@@ -13,7 +13,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_file_writer: Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buffer);
     var stderr_file_writer: Io.File.Writer = .initStreaming(.stderr(), io, &.{});
 
-    const weld_home = context.weldHome(init.arena.allocator(), init.environ_map) catch |err| switch (err) {
+    const weld = context.Weld.resolve(init.arena.allocator(), init.environ_map) catch |err| switch (err) {
         error.HomeNotFound => {
             try stderr_file_writer.interface.print(
                 "{s} is not set, so weld can't find where to keep its files. Set {s}, or set WELD_HOME to a folder of your choice\n",
@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !u8 {
         .arena = init.arena.allocator(),
         .cwd = Io.Dir.cwd(),
         .environ = init.environ_map,
-        .weld_home = weld_home,
+        .weld = weld,
         .out = &stdout_file_writer.interface,
         .err = &stderr_file_writer.interface,
     };

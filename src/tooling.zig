@@ -4,6 +4,68 @@ const builtin = @import("builtin");
 const context = @import("context.zig");
 const Context = context.Context;
 
+const Tool = enum { zig, clangd, @"clang-tidy", @"clang-format" };
+
+const Command = union(enum) {
+    install: Tool,
+    check: ?Tool,
+};
+
+pub fn run(ctx: Context, args: []const [:0]const u8) !void {
+    const cmd = parseCommand(args) orelse {
+        try ctx.err.print("invalid arguments. Run weld help tooling to see example usage\n", .{});
+        return error.AlreadyReported;
+    };
+
+    switch (cmd) {
+        .install => |tool| {
+            switch (tool) {
+                .zig => {
+                    try installZig(ctx);
+                },
+                else => {
+                    try ctx.err.print("installing other tools not supported yet\n", .{});
+                    return error.AlreadyReported;
+                },
+            }
+        },
+        .check => |tool| {
+            const t = tool orelse {
+                try ctx.err.print("weld tooling check is not implemented yet\n", .{});
+                return error.AlreadyReported;
+            };
+            switch (t) {
+                .zig => {
+                    if (!try context.fileExists(ctx, ctx.weld.zig_exe)) {
+                        try ctx.err.print("Zig {s} is not installed, run weld tooling install zig\n", .{zig_release.version});
+                        return error.AlreadyReported;
+                    }
+                    try ctx.out.print("{s}\n", .{ctx.weld.zig_exe});
+                },
+                else => {
+                    try ctx.err.print("check for other tools not implemented yet\n", .{});
+                    return error.AlreadyReported;
+                },
+            }
+        },
+    }
+}
+
+fn parseCommand(args: []const [:0]const u8) ?Command {
+    if (args.len == 0 or args.len > 2) return null;
+
+    const action = std.meta.stringToEnum(std.meta.Tag(Command), args[0]) orelse return null;
+    const tool: ?Tool = if (args.len == 2)
+        std.meta.stringToEnum(Tool, args[1]) orelse return null
+    else
+        null;
+
+    return switch (action) {
+        .install => .{ .install = tool orelse return null },
+        .check => .{ .check = tool },
+    };
+}
+
 /// The downloaded archive's own name, e.g. zig-aarch64-macos-0.17.1.tar.xz.
 const archive_name = std.fs.path.basename(zig_release.tarball);
 const archive_extension = if (builtin.os.tag == .windows) ".zip" else ".tar.xz";
@@ -14,7 +76,7 @@ comptime {
 }
 
 pub fn installZig(ctx: Context) !void {
-    const zig_path = try std.fs.path.join(ctx.arena, &.{ ctx.weld_home, "zig" });
+    const zig_path = try std.fs.path.join(ctx.arena, &.{ ctx.weld.home_dir, context.zig_dir_name });
     var zig_dir = try ctx.cwd.createDirPathOpen(ctx.io, zig_path, .{});
     defer zig_dir.close(ctx.io);
 

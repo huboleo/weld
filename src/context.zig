@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const zig_release = @import("zig_release");
 const Io = std.Io;
 
 pub const Context = struct {
@@ -10,11 +11,33 @@ pub const Context = struct {
     arena: std.mem.Allocator,
     cwd: Io.Dir,
     environ: *const std.process.Environ.Map,
-    /// Where weld keeps its own files, like the pinned Zig. See weldHome.
-    weld_home: []const u8,
+    weld: Weld,
     out: *Io.Writer,
     err: *Io.Writer,
 };
+
+/// The paths of weld's own files, all inside one home folder.
+pub const Weld = struct {
+    /// Where weld keeps its own files, like the pinned Zig. See weldHome.
+    home_dir: []const u8,
+    /// The pinned Zig's executable, inside home_dir.
+    zig_exe: []const u8,
+
+    /// Finds weld's home and every path inside it.
+    pub fn resolve(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) !Weld {
+        const home_dir = try weldHome(arena, environ);
+        return .{
+            .home_dir = home_dir,
+            .zig_exe = try std.fs.path.join(arena, &.{ home_dir, zig_exe_sub_path }),
+        };
+    }
+};
+
+/// The folder inside weld's home that holds every installed Zig version.
+pub const zig_dir_name = "zig";
+const zig_exe_name = if (builtin.os.tag == .windows) "zig.exe" else "zig";
+/// The pinned Zig's executable, relative to weld's home: zig/0.17.1/zig.
+const zig_exe_sub_path = zig_dir_name ++ std.fs.path.sep_str ++ zig_release.version ++ std.fs.path.sep_str ++ zig_exe_name;
 
 /// The folder where weld keeps its own files: WELD_HOME if it's set, otherwise the usual place
 /// for a program's data on this OS.
@@ -95,7 +118,10 @@ pub fn testContext(dir: Io.Dir, writer: *Io.Writer) Context {
         .arena = std.testing.allocator,
         .cwd = dir,
         .environ = &empty_environ,
-        .weld_home = "weld-home",
+        .weld = .{
+            .home_dir = "weld-home",
+            .zig_exe = "weld-home" ++ std.fs.path.sep_str ++ zig_exe_sub_path,
+        },
         .out = writer,
         .err = writer,
     };
@@ -162,4 +188,18 @@ test "weldHome: an error when the variable it needs is missing" {
     defer environ.deinit();
 
     try std.testing.expectError(error.HomeNotFound, weldHome(std.testing.allocator, &environ));
+}
+
+test "Weld.resolve: the pinned Zig is inside weld's home" {
+    var environ = try testEnviron();
+    defer environ.deinit();
+    try environ.put("WELD_HOME", "/opt/weld");
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const weld = try Weld.resolve(arena.allocator(), &environ);
+
+    try std.testing.expectEqualStrings("/opt/weld", weld.home_dir);
+    const zig_exe = try std.fs.path.join(arena.allocator(), &.{ "/opt/weld", "zig", zig_release.version, zig_exe_name });
+    try std.testing.expectEqualStrings(zig_exe, weld.zig_exe);
 }

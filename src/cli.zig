@@ -1,8 +1,9 @@
 const std = @import("std");
 const init = @import("init.zig");
+const tooling = @import("tooling.zig");
 const Context = @import("context.zig").Context;
 
-pub const CommandType = enum { init, build, run, @"test", lint, fmt, help };
+pub const CommandType = enum { init, build, run, @"test", lint, fmt, help, tooling };
 
 pub const Command = struct {
     type: CommandType,
@@ -54,6 +55,9 @@ pub fn runCommand(ctx: Context, args: []const [:0]const u8) !void {
         },
         .help => {
             return;
+        },
+        .tooling => {
+            try tooling.run(ctx, cmd.args);
         },
     }
 }
