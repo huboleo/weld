@@ -4,6 +4,64 @@ const builtin = @import("builtin");
 const context = @import("context.zig");
 const Context = context.Context;
 
+/// The downloaded archive's own name, e.g. zig-aarch64-macos-0.17.1.tar.xz.
+const archive_name = std.fs.path.basename(zig_release.tarball);
+const archive_extension = if (builtin.os.tag == .windows) ".zip" else ".tar.xz";
+comptime {
+    if (!std.mem.endsWith(u8, archive_name, archive_extension)) {
+        @compileError("expected a " ++ archive_extension ++ " archive, got " ++ archive_name);
+    }
+}
+
+pub fn installZig(ctx: Context) !void {
+    const zig_path = try std.fs.path.join(ctx.arena, &.{ ctx.weld_home, "zig" });
+    var zig_dir = try ctx.cwd.createDirPathOpen(ctx.io, zig_path, .{});
+    defer zig_dir.close(ctx.io);
+
+    if (try context.existsIn(ctx, zig_dir, zig_release.version)) return;
+
+    // TODO: add the URL of the manual installation guide to both messages once the documentation
+    // exists.
+    download(ctx, zig_dir, archive_name, zig_release.tarball, zig_release.shasum) catch |err| {
+        switch (err) {
+            error.ChecksumMismatch => try ctx.err.print(
+                "the downloaded {s} isn't the file weld expects (its checksum doesn't match), so it was deleted. Try again with 'weld tooling install zig', or install Zig by hand following the manual installation guide\n",
+                .{archive_name},
+            ),
+            else => try ctx.err.print(
+                "couldn't download {s}: {t}. Try again with 'weld tooling install zig', or install Zig by hand following the manual installation guide\n",
+                .{ zig_release.tarball, err },
+            ),
+        }
+        return error.AlreadyReported;
+    };
+
+    defer zig_dir.deleteFile(ctx.io, archive_name) catch {};
+
+    // Left over if an earlier install crashed halfway, so it's removed before starting again.
+    const tmp_name = zig_release.version ++ ".tmp";
+    zig_dir.deleteTree(ctx.io, tmp_name) catch {};
+    var tmp_dir = try zig_dir.createDirPathOpen(ctx.io, tmp_name, .{});
+    defer {
+        tmp_dir.close(ctx.io);
+        zig_dir.deleteTree(ctx.io, tmp_name) catch {};
+    }
+
+    const archive = try zig_dir.openFile(ctx.io, archive_name, .{});
+    defer archive.close(ctx.io);
+
+    if (builtin.os.tag == .windows) {
+        try extractZip(ctx, archive, tmp_dir);
+    } else {
+        try extractTarXz(ctx, archive, tmp_dir);
+    }
+
+    // The archive holds one folder named like the archive itself. Renaming it is the last step,
+    // so the version folder only appears once everything is extracted.
+    const top_folder = archive_name[0 .. archive_name.len - archive_extension.len];
+    try std.Io.Dir.rename(tmp_dir, top_folder, zig_dir, zig_release.version, ctx.io);
+}
+
 fn download(ctx: Context, dir: std.Io.Dir, file_name: []const u8, url: []const u8, shasum: []const u8) !void {
     const file = try dir.createFile(ctx.io, file_name, .{});
     defer file.close(ctx.io);
@@ -185,4 +243,27 @@ test "extractZip: extracts every file" {
     try extractZip(ctx, archive, tmp.dir);
 
     try expectFixtureFiles(tmp.dir);
+}
+
+test "installZig: does nothing when this Zig version is already installed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = context.testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+
+    // testContext puts weld's home at weld-home/ inside tmp. The file makes the version folder
+    // non-empty: if installZig didn't stop early, its final rename onto this folder would fail.
+    const installed = "weld-home/zig/" ++ zig_release.version;
+    try tmp.dir.createDirPath(std.testing.io, installed);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = installed ++ "/zig", .data = "installed" });
+
+    try installZig(ctx);
+
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("installed", try tmp.dir.readFile(std.testing.io, installed ++ "/zig", &buffer));
+    try std.testing.expectEqualStrings("", output.written());
 }

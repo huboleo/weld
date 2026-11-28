@@ -63,7 +63,13 @@ pub const Language = enum { c, @"c++" };
 /// Whether `path` exists relative to `ctx.cwd`. Errors other than "not found"
 /// (e.g. no permission) are returned, not treated as "doesn't exist".
 pub fn fileExists(ctx: Context, path: []const u8) !bool {
-    ctx.cwd.access(ctx.io, path, .{}) catch |err| switch (err) {
+    return existsIn(ctx, ctx.cwd, path);
+}
+
+/// Whether `path` exists inside `dir`, as a file or a folder. Errors other than "not found"
+/// (e.g. no permission) are returned, not treated as "doesn't exist".
+pub fn existsIn(ctx: Context, dir: Io.Dir, path: []const u8) !bool {
+    dir.access(ctx.io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
