@@ -2,7 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 
 const cli = @import("cli.zig");
-const Context = @import("context.zig").Context;
+const context = @import("context.zig");
+const Context = context.Context;
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -12,11 +13,23 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_file_writer: Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buffer);
     var stderr_file_writer: Io.File.Writer = .initStreaming(.stderr(), io, &.{});
 
+    const weld_home = context.weldHome(init.arena.allocator(), init.environ_map) catch |err| switch (err) {
+        error.HomeNotFound => {
+            try stderr_file_writer.interface.print(
+                "{s} is not set, so weld can't find where to keep its files. Set {s}, or set WELD_HOME to a folder of your choice\n",
+                .{ context.home_variable, context.home_variable },
+            );
+            return 1;
+        },
+        else => return err,
+    };
+
     const ctx: Context = .{
         .io = io,
         .arena = init.arena.allocator(),
         .cwd = Io.Dir.cwd(),
         .environ = init.environ_map,
+        .weld_home = weld_home,
         .out = &stdout_file_writer.interface,
         .err = &stderr_file_writer.interface,
     };
@@ -34,6 +47,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 test {
+    _ = @import("context.zig");
     _ = @import("init.zig");
     _ = @import("script.zig");
     _ = @import("paths.zig");
