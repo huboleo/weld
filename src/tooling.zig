@@ -69,6 +69,28 @@ fn download(ctx: Context, dir: std.Io.Dir, file_name: []const u8, url: []const u
     if (!std.mem.eql(u8, &hex, shasum)) return error.ChecksumMismatch;
 }
 
+/// Extracts a .tar.xz archive into `dest`, keeping the executable bit of files.
+fn extractTarXz(ctx: Context, archive: std.Io.File, dest: std.Io.Dir) !void {
+    var file_buffer: [64 * 1024]u8 = undefined;
+    var file_reader = archive.reader(ctx.io, &file_buffer);
+
+    // xz needs a dictionary of up to a few MB: it grows this empty buffer with the allocator
+    // as needed, and deinit frees it.
+    var xz = try std.compress.xz.Decompress.init(&file_reader.interface, ctx.arena, &.{});
+    defer xz.deinit();
+
+    try std.tar.extract(ctx.io, dest, &xz.reader, .{});
+}
+
+/// Extracts a .zip archive into `dest`. It takes the File.Reader itself, not a stream, because
+/// a zip's table of contents is at the end of the file.
+fn extractZip(ctx: Context, archive: std.Io.File, dest: std.Io.Dir) !void {
+    var file_buffer: [64 * 1024]u8 = undefined;
+    var file_reader = archive.reader(ctx.io, &file_buffer);
+
+    try std.zip.extract(dest, &file_reader, .{});
+}
+
 /// What weldHome gives on the OS the tests run on, with HOME and LOCALAPPDATA from testEnviron.
 const test_os_folder = switch (builtin.os.tag) {
     .macos => "/home/me/Library/Application Support/weld",
@@ -198,4 +220,68 @@ test "download: an HTTP error deletes the file" {
 
     try std.testing.expectError(error.DownloadFailed, downloadFromTestServer(tmp.dir, .not_found, "hello", hello_shasum));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "file", .{}));
+}
+
+// Both fixtures hold the same files: top/tool (executable) and top/lib/data.txt. They were made
+// with `COPYFILE_DISABLE=1 tar --no-mac-metadata -cJf` and `zip -rX`, so there are no macOS
+// ._ files in them.
+const fixture_tar_xz = @embedFile("fixtures/archive.tar.xz");
+const fixture_zip = @embedFile("fixtures/archive.zip");
+
+/// Writes an archive into `dir` and opens it, so it can be extracted like a downloaded one.
+fn openFixture(dir: std.Io.Dir, bytes: []const u8) !std.Io.File {
+    try dir.writeFile(std.testing.io, .{ .sub_path = "archive", .data = bytes });
+    return dir.openFile(std.testing.io, "archive", .{});
+}
+
+/// Checks that `dir` holds the files of the fixtures.
+fn expectFixtureFiles(dir: std.Io.Dir) !void {
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("#!/bin/sh\necho tool\n", try dir.readFile(std.testing.io, "top/tool", &buffer));
+    try std.testing.expectEqualStrings("data\n", try dir.readFile(std.testing.io, "top/lib/data.txt", &buffer));
+}
+
+test "extractTarXz: extracts every file and keeps the executable bit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const ctx = context.testContext(tmp.dir, &output.writer);
+
+    const archive = try openFixture(tmp.dir, fixture_tar_xz);
+    defer archive.close(std.testing.io);
+    try extractTarXz(ctx, archive, tmp.dir);
+
+    try expectFixtureFiles(tmp.dir);
+    // Without the executable bit, the extracted zig couldn't be run. Windows has no such bit.
+    if (std.Io.File.Permissions.has_executable_bit) {
+        const stat = try tmp.dir.statFile(std.testing.io, "top/tool", .{});
+        try std.testing.expect(stat.permissions.toMode() & 0o100 != 0);
+    }
+}
+
+test "extractTarXz: an archive that isn't .tar.xz is an error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const ctx = context.testContext(tmp.dir, &output.writer);
+
+    const archive = try openFixture(tmp.dir, fixture_zip);
+    defer archive.close(std.testing.io);
+    try std.testing.expectError(error.NotXzStream, extractTarXz(ctx, archive, tmp.dir));
+}
+
+test "extractZip: extracts every file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const ctx = context.testContext(tmp.dir, &output.writer);
+
+    const archive = try openFixture(tmp.dir, fixture_zip);
+    defer archive.close(std.testing.io);
+    try extractZip(ctx, archive, tmp.dir);
+
+    try expectFixtureFiles(tmp.dir);
 }
