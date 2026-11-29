@@ -73,5 +73,6 @@ const usage =
     \\  lint    Run clang-tidy
     \\  fmt     Run clang-format 
     \\  help    Prints commands with their options
+    \\  tooling Install or check the tools weld uses, like Zig
     \\
 ;

@@ -13,7 +13,7 @@ const Command = union(enum) {
 
 pub fn run(ctx: Context, args: []const [:0]const u8) !void {
     const cmd = parseCommand(args) orelse {
-        try ctx.err.print("invalid arguments. Run weld help tooling to see example usage\n", .{});
+        try ctx.err.print("Invalid arguments. Example usage:\n{s}", .{usage});
         return error.AlreadyReported;
     };
 
@@ -21,7 +21,7 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
         .install => |tool| {
             switch (tool) {
                 .zig => {
-                    try installZig(ctx);
+                    try ensureZigIsInstalled(ctx);
                 },
                 else => {
                     try ctx.err.print("installing other tools not supported yet\n", .{});
@@ -51,6 +51,17 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
     }
 }
 
+const usage =
+    \\weld tooling <action> [tool]
+    \\
+    \\actions:
+    \\  install <tool>  Install a tool into weld's home
+    \\  check [tool]    Print where a tool is installed
+    \\
+    \\tools: zig (clangd, clang-tidy and clang-format aren't supported yet)
+    \\
+;
+
 fn parseCommand(args: []const [:0]const u8) ?Command {
     if (args.len == 0 or args.len > 2) return null;
 
@@ -75,12 +86,19 @@ comptime {
     }
 }
 
-pub fn installZig(ctx: Context) !void {
+/// Installs the pinned Zig unless it's already there. Commands that run Zig call this first, so
+/// the code after it can use ctx.weld.zig_exe without checking.
+pub fn ensureZigIsInstalled(ctx: Context) !void {
+    if (try context.fileExists(ctx, ctx.weld.zig_exe)) return;
+    try installZig(ctx);
+}
+
+/// Downloads and extracts the pinned Zig into weld's home. It doesn't check whether it's already
+/// installed: see ensureZigIsInstalled.
+fn installZig(ctx: Context) !void {
     const zig_path = try std.fs.path.join(ctx.arena, &.{ ctx.weld.home_dir, context.zig_dir_name });
     var zig_dir = try ctx.cwd.createDirPathOpen(ctx.io, zig_path, .{});
     defer zig_dir.close(ctx.io);
-
-    if (try context.existsIn(ctx, zig_dir, zig_release.version)) return;
 
     // TODO: add the URL of the manual installation guide to both messages once the documentation
     // exists.
@@ -307,7 +325,7 @@ test "extractZip: extracts every file" {
     try expectFixtureFiles(tmp.dir);
 }
 
-test "installZig: does nothing when this Zig version is already installed" {
+test "ensureZigIsInstalled: does nothing when this Zig version is already installed" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -317,15 +335,65 @@ test "installZig: does nothing when this Zig version is already installed" {
     var ctx = context.testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
-    // testContext puts weld's home at weld-home/ inside tmp. The file makes the version folder
-    // non-empty: if installZig didn't stop early, its final rename onto this folder would fail.
-    const installed = "weld-home/zig/" ++ zig_release.version;
-    try tmp.dir.createDirPath(std.testing.io, installed);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = installed ++ "/zig", .data = "installed" });
+    // testContext puts weld's home at weld-home/ inside tmp, so zig_exe is a path inside tmp too.
+    // The fake executable makes the version folder non-empty: if installZig ran anyway, its final
+    // rename onto this folder would fail.
+    try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(ctx.weld.zig_exe).?);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ctx.weld.zig_exe, .data = "installed" });
 
-    try installZig(ctx);
+    try ensureZigIsInstalled(ctx);
 
     var buffer: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("installed", try tmp.dir.readFile(std.testing.io, installed ++ "/zig", &buffer));
+    try std.testing.expectEqualStrings("installed", try tmp.dir.readFile(std.testing.io, ctx.weld.zig_exe, &buffer));
     try std.testing.expectEqualStrings("", output.written());
+}
+
+test "parseCommand: valid arguments" {
+    try std.testing.expectEqual(@as(?Command, .{ .install = .zig }), parseCommand(&.{ "install", "zig" }));
+    try std.testing.expectEqual(@as(?Command, .{ .check = null }), parseCommand(&.{"check"}));
+    try std.testing.expectEqual(@as(?Command, .{ .check = .@"clang-tidy" }), parseCommand(&.{ "check", "clang-tidy" }));
+}
+
+test "parseCommand: invalid arguments" {
+    try std.testing.expect(parseCommand(&.{}) == null);
+    try std.testing.expect(parseCommand(&.{"remove"}) == null);
+    try std.testing.expect(parseCommand(&.{"install"}) == null);
+    try std.testing.expect(parseCommand(&.{ "install", "gcc" }) == null);
+    try std.testing.expect(parseCommand(&.{ "check", "zig", "extra" }) == null);
+}
+
+test "run: invalid arguments print the usage" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const ctx = context.testContext(tmp.dir, &output.writer);
+
+    try std.testing.expectError(error.AlreadyReported, run(ctx, &.{"install"}));
+    try std.testing.expect(std.mem.endsWith(u8, output.written(), usage));
+}
+
+test "run: check zig without Zig installed is an error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const ctx = context.testContext(tmp.dir, &output.writer);
+
+    try std.testing.expectError(error.AlreadyReported, run(ctx, &.{ "check", "zig" }));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "weld tooling install zig") != null);
+}
+
+test "run: check zig prints where Zig is installed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const ctx = context.testContext(tmp.dir, &output.writer);
+
+    try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(ctx.weld.zig_exe).?);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ctx.weld.zig_exe, .data = "installed" });
+
+    try run(ctx, &.{ "check", "zig" });
+    try std.testing.expectEqualStrings(ctx.weld.zig_exe, std.mem.trimEnd(u8, output.written(), "\n"));
 }
