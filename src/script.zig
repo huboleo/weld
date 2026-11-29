@@ -11,16 +11,38 @@ const build_h = @embedFile("weld/build.h");
 const build_hpp = @embedFile("weld/build.hpp");
 const bridge = @embedFile("bridge.cpp");
 
-// Where the runtime is written, inside the project.
-// Passed as -isystem, not -I: the headers are weld's, so like a system header they get no
-// warnings or clang-tidy hints in the user's project.
-const runtime_include_dir = "weld-out/runtime/include";
-const runtime_header_dir = runtime_include_dir ++ "/weld"; // so <weld/build.h> resolves
-const runtime_c_header_path = runtime_header_dir ++ "/build.h";
-const runtime_cpp_header_path = runtime_header_dir ++ "/build.hpp";
-const runtime_bridge_path = "weld-out/runtime/bridge.cpp";
-const runtime_lib_dir = "weld-out/runtime/lib";
-const runtime_lib_path = runtime_lib_dir ++ "/libweld_runtime.a";
+// The runtime's files, relative to ctx.weld.runtime_dir (see writeRuntime).
+// The include folder is passed as -isystem, not -I: the headers are weld's, so like a system
+// header they get no warnings or clang-tidy hints in the user's project.
+const runtime_include_sub_path = "include";
+const runtime_bridge_sub_path = "bridge.cpp";
+const runtime_lib_sub_path = "lib/libweld_runtime.a";
+
+/// Every file of the runtime with its contents, so writeRuntime writes them in one loop.
+const runtime_files = [_]struct { sub_path: []const u8, data: []const u8 }{
+    // include/weld/, so <weld/build.h> resolves.
+    .{ .sub_path = runtime_include_sub_path ++ "/weld/build.h", .data = build_h },
+    .{ .sub_path = runtime_include_sub_path ++ "/weld/build.hpp", .data = build_hpp },
+    .{ .sub_path = runtime_bridge_sub_path, .data = bridge },
+    .{ .sub_path = runtime_lib_sub_path, .data = runtime_lib },
+};
+
+/// The runtime's files can't be changed by accident: clangd's "go to definition" opens them, and
+/// the editor warns before an edit. Computed at compile time.
+const read_only: std.Io.File.Permissions = if (builtin.os.tag == .windows)
+    // std's setReadOnly doesn't compile for Windows in Zig 0.17.1 (it uses a constant that no
+    // longer exists), so the attribute is set directly.
+    @enumFromInt(@as(std.os.windows.DWORD, @bitCast(std.os.windows.FILE.ATTRIBUTE{ .READONLY = true })))
+else
+    std.Io.File.Permissions.default_file.setReadOnly(true);
+
+/// Whether `permissions` are read-only, for the tests. `readOnly` has the same Windows bug as
+/// `setReadOnly`.
+fn isReadOnly(permissions: std.Io.File.Permissions) bool {
+    return if (builtin.os.tag == .windows) permissions.toAttributes().READONLY else permissions.readOnly();
+}
+
+// The project's own files, inside the project.
 const runner_path = "weld-out/build-runner" ++ builtin.target.exeFileExt();
 const description_path = "weld-out/description.json";
 
@@ -33,24 +55,47 @@ pub fn describe(ctx: Context) !Description {
     return readDescription(ctx);
 }
 
-/// Writes the embedded runtime and its header into the project, where the
-/// compiler can read them.
+/// Writes the embedded runtime into weld's home, read-only, where every project's build script
+/// is compiled against it. Temporary until fingerprinting exists (see PLAN.md): an existing
+/// runtime folder is used as it is, even if this weld's runtime is different.
 fn writeRuntime(ctx: Context) !void {
-    try ctx.cwd.createDirPath(ctx.io, runtime_header_dir);
-    try ctx.cwd.writeFile(ctx.io, .{ .sub_path = runtime_c_header_path, .data = build_h });
-    try ctx.cwd.writeFile(ctx.io, .{ .sub_path = runtime_cpp_header_path, .data = build_hpp });
+    if (try context.fileExists(ctx, ctx.weld.runtime_dir)) return;
 
-    try ctx.cwd.createDirPath(ctx.io, runtime_lib_dir);
-    try ctx.cwd.writeFile(ctx.io, .{ .sub_path = runtime_lib_path, .data = runtime_lib });
-    try ctx.cwd.writeFile(ctx.io, .{ .sub_path = runtime_bridge_path, .data = bridge });
+    // Written into a .tmp folder that is renamed last, like the pinned Zig, so runtime_dir only
+    // appears once every file is complete. A leftover from a crashed run is removed first.
+    const tmp_path = try std.mem.concat(ctx.arena, u8, &.{ ctx.weld.runtime_dir, ".tmp" });
+    ctx.cwd.deleteTree(ctx.io, tmp_path) catch {};
+    var tmp_dir = try ctx.cwd.createDirPathOpen(ctx.io, tmp_path, .{});
+    defer {
+        tmp_dir.close(ctx.io);
+        ctx.cwd.deleteTree(ctx.io, tmp_path) catch {};
+    }
+
+    for (runtime_files) |file| {
+        if (std.fs.path.dirname(file.sub_path)) |dir| try tmp_dir.createDirPath(ctx.io, dir);
+        try tmp_dir.writeFile(ctx.io, .{ .sub_path = file.sub_path, .data = file.data });
+        try tmp_dir.setFilePermissions(ctx.io, file.sub_path, read_only, .{});
+    }
+
+    try std.Io.Dir.rename(ctx.cwd, tmp_path, ctx.cwd, ctx.weld.runtime_dir, ctx.io);
+}
+
+/// The path of a runtime file or folder, from its path relative to runtime_dir.
+fn runtimePath(ctx: Context, sub_path: []const u8) ![]const u8 {
+    return std.fs.path.join(ctx.arena, &.{ ctx.weld.runtime_dir, sub_path });
 }
 
 /// Compiles the project's build script and links it with the runtime (written by writeRuntime) into the build runner.
 /// Compiler errors are shown to the user unchanged.
 fn compileRunner(ctx: Context, language: Language) !void {
+    // The compiler doesn't create the runner's folder itself.
+    try ctx.cwd.createDirPath(ctx.io, comptime std.fs.path.dirname(runner_path).?);
+
+    const include_dir = try runtimePath(ctx, runtime_include_sub_path);
+    const lib_path = try runtimePath(ctx, runtime_lib_sub_path);
     const argv: []const []const u8 = switch (language) {
-        .c => &.{ ctx.weld.zig_exe, "cc", "-std=gnu17", "-isystem", runtime_include_dir, "build.c", runtime_lib_path, "-o", runner_path },
-        .@"c++" => &.{ ctx.weld.zig_exe, "c++", "-std=c++23", "-isystem", runtime_include_dir, "build.cpp", runtime_bridge_path, runtime_lib_path, "-o", runner_path },
+        .c => &.{ ctx.weld.zig_exe, "cc", "-std=gnu17", "-isystem", include_dir, "build.c", lib_path, "-o", runner_path },
+        .@"c++" => &.{ ctx.weld.zig_exe, "c++", "-std=c++23", "-isystem", include_dir, "build.cpp", try runtimePath(ctx, runtime_bridge_sub_path), lib_path, "-o", runner_path },
     };
 
     const result = try std.process.run(ctx.arena, ctx.io, .{
@@ -67,11 +112,14 @@ fn compileRunner(ctx: Context, language: Language) !void {
 
 /// The build script's command as clangd should see it: the same flags as in compileRunner,
 /// without the runtime library and the output, which only matter for linking.
-pub fn compileCommand(language: Language) []const []const u8 {
-    return switch (language) {
-        .c => &.{ "clang", "-std=gnu17", "-isystem", runtime_include_dir, "-c", "build.c" },
-        .@"c++" => &.{ "clang++", "-std=c++23", "-isystem", runtime_include_dir, "-c", "build.cpp" },
-    };
+pub fn compileCommand(ctx: Context, language: Language) ![]const []const u8 {
+    const include_dir = try runtimePath(ctx, runtime_include_sub_path);
+    // The list holds a runtime value, so it lives on this function's stack: it's copied into the
+    // arena before it's returned.
+    return ctx.arena.dupe([]const u8, switch (language) {
+        .c => &.{ "clang", "-std=gnu17", "-isystem", include_dir, "-c", "build.c" },
+        .@"c++" => &.{ "clang++", "-std=c++23", "-isystem", include_dir, "-c", "build.cpp" },
+    });
 }
 
 /// Runs the build runner, which writes the description to description_path.
@@ -138,31 +186,45 @@ const testContext = context.testContext;
 // For the tests that compile a build script.
 const testContextWithZig = context.testContextWithZig;
 
-test "writeRuntime: writes every file where the compiler expects it" {
+test "writeRuntime: writes every file into weld's home, read-only" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    const ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
 
     try writeRuntime(ctx);
 
-    const lib = try tmp.dir.readFileAlloc(testing.io, runtime_lib_path, testing.allocator, .unlimited);
-    defer testing.allocator.free(lib);
+    for (runtime_files) |file| {
+        const path = try runtimePath(ctx, file.sub_path);
+        try testing.expectEqualStrings(file.data, try tmp.dir.readFileAlloc(testing.io, path, ctx.arena, .unlimited));
+        try testing.expect(isReadOnly((try tmp.dir.statFile(testing.io, path, .{})).permissions));
+    }
     // Every static library (ar archive) starts with this signature.
-    try testing.expect(std.mem.startsWith(u8, lib, "!<arch>\n"));
+    try testing.expect(std.mem.startsWith(u8, runtime_lib, "!<arch>\n"));
+    // Only the finished folder is left.
+    try testing.expect(!try context.fileExists(ctx, try std.mem.concat(ctx.arena, u8, &.{ ctx.weld.runtime_dir, ".tmp" })));
+}
 
-    const c_header = try tmp.dir.readFileAlloc(testing.io, runtime_c_header_path, testing.allocator, .unlimited);
-    defer testing.allocator.free(c_header);
-    try testing.expectEqualStrings(build_h, c_header);
+test "writeRuntime: an existing runtime folder is left as it is" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try tmp.dir.createDirPath(testing.io, ctx.weld.runtime_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = try runtimePath(ctx, "marker"), .data = "old" });
 
-    const cpp_header = try tmp.dir.readFileAlloc(testing.io, runtime_cpp_header_path, testing.allocator, .unlimited);
-    defer testing.allocator.free(cpp_header);
-    try testing.expectEqualStrings(build_hpp, cpp_header);
+    try writeRuntime(ctx);
 
-    const written_bridge = try tmp.dir.readFileAlloc(testing.io, runtime_bridge_path, testing.allocator, .unlimited);
-    defer testing.allocator.free(written_bridge);
-    try testing.expectEqualStrings(bridge, written_bridge);
+    try tmp.dir.access(testing.io, try runtimePath(ctx, "marker"), .{});
+    try testing.expect(!try context.fileExists(ctx, try runtimePath(ctx, runtime_bridge_sub_path)));
 }
 
 test "findScript: build.c gives c" {

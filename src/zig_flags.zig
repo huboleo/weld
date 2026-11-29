@@ -22,9 +22,15 @@ pub const Flags = struct {
     cpp_files: []const []const u8,
 };
 
-/// Where the flags are kept between runs, with everything they depend on: which Zig (its version,
-/// and where it's installed, because the paths are absolute) and the target.
-const cache_path = "weld-out/zig-flags.json";
+/// The file the flags are kept in between runs, inside weld's home: they depend only on Zig and
+/// the target, not on the project, so every project shares them. It also holds everything they
+/// depend on: which Zig (its version, and where it's installed, because the paths are absolute)
+/// and the target.
+const cache_name = "zig-flags.json";
+
+fn cachePath(ctx: Context) ![]const u8 {
+    return std.fs.path.join(ctx.arena, &.{ ctx.weld.home_dir, cache_name });
+}
 
 const Cache = struct {
     zig_version: []const u8,
@@ -52,15 +58,15 @@ pub fn get(ctx: Context) !Flags {
 
     const cache: Cache = .{ .zig_version = zig_release.version, .lib_dir = ctx.weld.zig_lib_dir, .target = host_target, .flags = flags };
     const json = try std.json.Stringify.valueAlloc(ctx.arena, cache, .{ .whitespace = .indent_2 });
-    try ctx.cwd.createDirPath(ctx.io, "weld-out");
-    try ctx.cwd.writeFile(ctx.io, .{ .sub_path = cache_path, .data = json });
+    try ctx.cwd.createDirPath(ctx.io, ctx.weld.home_dir);
+    try ctx.cwd.writeFile(ctx.io, .{ .sub_path = try cachePath(ctx), .data = json });
 
     return flags;
 }
 
 /// The cache, or null if there is none or it can't be read. Then the flags are simply asked again.
 fn readCache(ctx: Context) !?Cache {
-    const bytes = ctx.cwd.readFileAlloc(ctx.io, cache_path, ctx.arena, .unlimited) catch |err| switch (err) {
+    const bytes = ctx.cwd.readFileAlloc(ctx.io, try cachePath(ctx), ctx.arena, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -311,9 +317,9 @@ fn writeTestCache(ctx: Context, lib_dir: []const u8) !void {
         .target = host_target,
         .flags = .{ .c_files = &.{"--cached-c"}, .cpp_files = &.{"--cached-cpp"} },
     };
-    try ctx.cwd.createDirPath(ctx.io, "weld-out");
+    try ctx.cwd.createDirPath(ctx.io, ctx.weld.home_dir);
     try ctx.cwd.writeFile(ctx.io, .{
-        .sub_path = cache_path,
+        .sub_path = try cachePath(ctx),
         .data = try std.json.Stringify.valueAlloc(ctx.arena, cache, .{}),
     });
 }

@@ -33,7 +33,7 @@ pub fn write(ctx: Context, desc: Description, zig_flags: ZigFlags) !void {
             .@"c++" => "build.cpp",
         },
         .arguments = try std.mem.concat(ctx.arena, []const u8, &.{
-            script.compileCommand(language),
+            try script.compileCommand(ctx, language),
             switch (language) {
                 .c => zig_flags.c_files,
                 .@"c++" => zig_flags.cpp_files,
@@ -203,6 +203,9 @@ test "prepareArguments: every source directory gets its own -iquote, after the i
     );
 }
 
+/// The runtime's include folder in testContext's weld home, as script.compileCommand gives it.
+const test_runtime_include = "weld-home" ++ std.fs.path.sep_str ++ "runtime" ++ std.fs.path.sep_str ++ "include";
+
 test "write: one entry for every file of every target" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -238,7 +241,7 @@ test "write: one entry for every file of every target" {
     const http_c = "net" ++ std.fs.path.sep_str ++ "http.c";
 
     try testing.expectEqualDeep(@as([]const Entry, &.{
-        .{ .directory = root, .file = "build.c", .arguments = &.{ "clang", "-std=gnu17", "-isystem", "weld-out/runtime/include", "-c", "build.c", "--zig-c" } },
+        .{ .directory = root, .file = "build.c", .arguments = &.{ "clang", "-std=gnu17", "-isystem", test_runtime_include, "-c", "build.c", "--zig-c" } },
         .{ .directory = root, .file = main_cpp, .arguments = &.{ "clang++", "-std=c++23", "-c", main_cpp, "-I", "include/", "-iquote", "src", "--zig-cpp" } },
         .{ .directory = root, .file = util_c, .arguments = &.{ "clang", "-std=gnu17", "-c", util_c, "-I", "include/", "-iquote", "src", "--zig-c" } },
         .{ .directory = root, .file = http_c, .arguments = &.{ "clang", "-std=gnu17", "-c", http_c, "-iquote", "net", "--zig-c" } },
@@ -265,7 +268,7 @@ test "write: a build.cpp gets clang++ and C++23" {
     try testing.expectEqual(1, entries.len);
     try testing.expectEqualStrings("build.cpp", entries[0].file);
     try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "clang++", "-std=c++23", "-isystem", "weld-out/runtime/include", "-c", "build.cpp", "--zig-cpp" }),
+        @as([]const []const u8, &.{ "clang++", "-std=c++23", "-isystem", test_runtime_include, "-c", "build.cpp", "--zig-cpp" }),
         entries[0].arguments,
     );
 }

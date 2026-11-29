@@ -25,6 +25,9 @@ pub const Weld = struct {
     zig_exe: []const u8,
     /// The pinned Zig's lib folder, inside home_dir. Zig's dry run prints header paths inside it.
     zig_lib_dir: []const u8,
+    /// The runtime build scripts are compiled with (headers, bridge, library), inside home_dir and
+    /// shared by all projects. Temporary: without a hash in its name, so see PLAN.md.
+    runtime_dir: []const u8,
 
     /// Creates weld's home `home` (from weldHome) if needed, and gives it and every path inside it
     /// as absolute paths with symlinks resolved. Zig resolves its own location the same way, so
@@ -39,12 +42,15 @@ pub const Weld = struct {
             .home_dir = home_dir,
             .zig_exe = try std.fs.path.join(arena, &.{ home_dir, zig_exe_sub_path }),
             .zig_lib_dir = try std.fs.path.join(arena, &.{ home_dir, zig_lib_sub_path }),
+            .runtime_dir = try std.fs.path.join(arena, &.{ home_dir, runtime_dir_name }),
         };
     }
 };
 
 /// The folder inside weld's home that holds every installed Zig version.
 pub const zig_dir_name = "zig";
+/// The folder inside weld's home that holds the runtime.
+const runtime_dir_name = "runtime";
 const zig_exe_name = if (builtin.os.tag == .windows) "zig.exe" else "zig";
 /// The pinned Zig's folder, relative to weld's home: zig/0.17.1.
 const zig_version_sub_path = zig_dir_name ++ std.fs.path.sep_str ++ zig_release.version;
@@ -137,6 +143,7 @@ pub fn testContext(dir: Io.Dir, writer: *Io.Writer) Context {
             .home_dir = "weld-home",
             .zig_exe = "weld-home" ++ std.fs.path.sep_str ++ zig_exe_sub_path,
             .zig_lib_dir = "weld-home" ++ std.fs.path.sep_str ++ zig_lib_sub_path,
+            .runtime_dir = "weld-home" ++ std.fs.path.sep_str ++ runtime_dir_name,
         },
         .out = writer,
         .err = writer,
@@ -247,6 +254,8 @@ test "Weld.resolve: a relative home is created and becomes absolute, with the pi
     try std.testing.expectEqualStrings(zig_exe, weld.zig_exe);
     const zig_lib_dir = try std.fs.path.join(arena.allocator(), &.{ weld.home_dir, "zig", zig_release.version, "lib" });
     try std.testing.expectEqualStrings(zig_lib_dir, weld.zig_lib_dir);
+    const runtime_dir = try std.fs.path.join(arena.allocator(), &.{ weld.home_dir, "runtime" });
+    try std.testing.expectEqualStrings(runtime_dir, weld.runtime_dir);
 }
 
 test "Weld.resolve: a symlink is resolved to the real folder" {
