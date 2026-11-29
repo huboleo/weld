@@ -21,7 +21,14 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
         .install => |tool| {
             switch (tool) {
                 .zig => {
-                    try ensureZigIsInstalled(ctx);
+                    // zig_exe always has zig/<version>/ in it, so it has a parent folder.
+                    const zig_dir = std.fs.path.dirname(ctx.weld.zig_exe).?;
+                    if (try context.fileExists(ctx, ctx.weld.zig_exe)) {
+                        try ctx.out.print("Zig {s} is already installed in {s}\n", .{ zig_release.version, zig_dir });
+                        return;
+                    }
+                    try installZig(ctx);
+                    try ctx.out.print("installed Zig {s} into {s}\n", .{ zig_release.version, zig_dir });
                 },
                 else => {
                     try ctx.err.print("installing other tools not supported yet\n", .{});
@@ -99,6 +106,9 @@ fn installZig(ctx: Context) !void {
     const zig_path = try std.fs.path.join(ctx.arena, &.{ ctx.weld.home_dir, context.zig_dir_name });
     var zig_dir = try ctx.cwd.createDirPathOpen(ctx.io, zig_path, .{});
     defer zig_dir.close(ctx.io);
+
+    // To stderr: it has no buffer, so the line shows up before the download starts.
+    try ctx.err.print("downloading {s}...\n", .{zig_release.tarball});
 
     // TODO: add the URL of the manual installation guide to both messages once the documentation
     // exists.
@@ -396,4 +406,19 @@ test "run: check zig prints where Zig is installed" {
 
     try run(ctx, &.{ "check", "zig" });
     try std.testing.expectEqualStrings(ctx.weld.zig_exe, std.mem.trimEnd(u8, output.written(), "\n"));
+}
+
+test "run: install zig when it's already installed says so and downloads nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const ctx = context.testContext(tmp.dir, &output.writer);
+
+    try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(ctx.weld.zig_exe).?);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ctx.weld.zig_exe, .data = "installed" });
+
+    try run(ctx, &.{ "install", "zig" });
+    try std.testing.expect(std.mem.startsWith(u8, output.written(), "Zig " ++ zig_release.version ++ " is already installed in "));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "downloading") == null);
 }
