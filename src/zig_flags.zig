@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const zig_release = @import("zig_release");
 const context = @import("context.zig");
 const Context = context.Context;
 const Language = context.Language;
@@ -35,11 +36,9 @@ const Cache = struct {
 /// Returns clangd's flags for C and C++ files on the host. Zig is asked only when the cache is
 /// missing or was made for a different Zig or target.
 pub fn get(ctx: Context) !Flags {
-    const env = try zigEnv(ctx);
-
     if (try readCache(ctx)) |cache| {
-        if (std.mem.eql(u8, cache.zig_version, env.version) and
-            std.mem.eql(u8, cache.lib_dir, env.lib_dir) and
+        if (std.mem.eql(u8, cache.zig_version, zig_release.version) and
+            std.mem.eql(u8, cache.lib_dir, ctx.weld.zig_lib_dir) and
             std.mem.eql(u8, cache.target, host_target))
         {
             return cache.flags;
@@ -47,11 +46,11 @@ pub fn get(ctx: Context) !Flags {
     }
 
     const flags: Flags = .{
-        .c_files = try dryRun(ctx, .c, env.lib_dir),
-        .cpp_files = try dryRun(ctx, .@"c++", env.lib_dir),
+        .c_files = try dryRun(ctx, .c),
+        .cpp_files = try dryRun(ctx, .@"c++"),
     };
 
-    const cache: Cache = .{ .zig_version = env.version, .lib_dir = env.lib_dir, .target = host_target, .flags = flags };
+    const cache: Cache = .{ .zig_version = zig_release.version, .lib_dir = ctx.weld.zig_lib_dir, .target = host_target, .flags = flags };
     const json = try std.json.Stringify.valueAlloc(ctx.arena, cache, .{ .whitespace = .indent_2 });
     try ctx.cwd.createDirPath(ctx.io, "weld-out");
     try ctx.cwd.writeFile(ctx.io, .{ .sub_path = cache_path, .data = json });
@@ -73,7 +72,7 @@ fn readCache(ctx: Context) !?Cache {
 }
 
 /// Runs Zig's dry run for `language` and returns clangd's flags from it (see `parse`).
-fn dryRun(ctx: Context, language: Language, lib_dir: []const u8) ![]const []const u8 {
+fn dryRun(ctx: Context, language: Language) ![]const []const u8 {
     try ctx.cwd.createDirPath(ctx.io, probe_dir);
     // Also when Zig fails. A folder that can't be deleted is only a leftover, not an error.
     defer ctx.cwd.deleteTree(ctx.io, probe_dir) catch {};
@@ -89,8 +88,8 @@ fn dryRun(ctx: Context, language: Language, lib_dir: []const u8) ![]const []cons
     try dir.writeFile(ctx.io, .{ .sub_path = probe, .data = "" });
 
     const argv: []const []const u8 = switch (language) {
-        .c => &.{ "zig", "cc", "-target", host_target, "-###", "-c", "probe.c" },
-        .@"c++" => &.{ "zig", "c++", "-target", host_target, "-###", "-c", "probe.cpp" },
+        .c => &.{ ctx.weld.zig_exe, "cc", "-target", host_target, "-###", "-c", "probe.c" },
+        .@"c++" => &.{ ctx.weld.zig_exe, "c++", "-target", host_target, "-###", "-c", "probe.cpp" },
     };
     const result = try std.process.run(ctx.arena, ctx.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     if (!result.term.success()) {
@@ -99,7 +98,7 @@ fn dryRun(ctx: Context, language: Language, lib_dir: []const u8) ![]const []cons
     }
 
     // Clang prints the commands to stderr.
-    const flags = try parse(ctx.arena, result.stderr, lib_dir);
+    const flags = try parse(ctx.arena, result.stderr, ctx.weld.zig_lib_dir);
 
     // Without these, clangd would add the system's own headers on top of Zig's. (Zig's command
     // has -nostdsysteminc for that, which clangd doesn't understand.)
@@ -109,40 +108,6 @@ fn dryRun(ctx: Context, language: Language, lib_dir: []const u8) ![]const []cons
     };
 
     return std.mem.concat(ctx.arena, []const u8, &.{ flags, no_system_headers });
-}
-
-/// What `zig env` tells about the Zig on the PATH. `parse` needs `lib_dir` to recognize Zig's
-/// builtin headers.
-const ZigEnv = struct {
-    version: []const u8,
-    lib_dir: []const u8,
-};
-
-fn zigEnv(ctx: Context) !ZigEnv {
-    const result = try std.process.run(ctx.arena, ctx.io, .{
-        .argv = &.{ "zig", "env" },
-        .cwd = context.childCwd(ctx),
-    });
-    if (!result.term.success()) {
-        try ctx.err.print("zig env failed:\n{s}", .{result.stderr});
-        return error.AlreadyReported;
-    }
-
-    // `zig env` prints ZON. Its parser also handles escaped paths, like C:\\zig\\lib on Windows.
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    return std.zon.parse.fromSlice(ZigEnv, .{
-        .gpa = ctx.arena,
-        .arena = ctx.arena,
-        .source = try ctx.arena.dupeSentinel(u8, result.stdout, 0),
-        .diagnostics = &diagnostics,
-        .ignore_unknown_fields = true,
-    }) catch |err| switch (err) {
-        error.ParseZon => {
-            try ctx.err.print("can't read the output of zig env\n", .{});
-            return error.AlreadyReported;
-        },
-        else => return err,
-    };
 }
 
 /// Picks clangd's flags out of what `zig cc -###` prints: `-triple` as `--target=`, the
@@ -307,10 +272,10 @@ test "get: runs Zig and returns the target and Zig's own headers" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
+    var ctx = context.testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
-    const lib_dir = (try zigEnv(ctx)).lib_dir;
+    const lib_dir = ctx.weld.zig_lib_dir;
     const builtin_headers = try std.fs.path.join(ctx.arena, &.{ lib_dir, "include" });
     const both = try get(ctx);
 
@@ -341,7 +306,7 @@ test "get: runs Zig and returns the target and Zig's own headers" {
 /// and made-up flags.
 fn writeTestCache(ctx: Context, lib_dir: []const u8) !void {
     const cache: Cache = .{
-        .zig_version = (try zigEnv(ctx)).version,
+        .zig_version = zig_release.version,
         .lib_dir = lib_dir,
         .target = host_target,
         .flags = .{ .c_files = &.{"--cached-c"}, .cpp_files = &.{"--cached-cpp"} },
@@ -360,9 +325,9 @@ test "get: a cache for the same Zig and target is used, and Zig isn't asked" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
+    var ctx = context.testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
-    try writeTestCache(ctx, (try zigEnv(ctx)).lib_dir);
+    try writeTestCache(ctx, ctx.weld.zig_lib_dir);
 
     const flags = try get(ctx);
 
@@ -378,7 +343,7 @@ test "get: a cache for a Zig installed elsewhere is replaced" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
+    var ctx = context.testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     // The same version, but another lib_dir: e.g. Homebrew's Zig and weld's own download.
     try writeTestCache(ctx, "/somewhere/else/lib");
@@ -387,7 +352,7 @@ test "get: a cache for a Zig installed elsewhere is replaced" {
 
     try testing.expect(std.mem.startsWith(u8, flags.c_files[0], "--target="));
     const cache = (try readCache(ctx)).?;
-    try testing.expectEqualStrings((try zigEnv(ctx)).lib_dir, cache.lib_dir);
+    try testing.expectEqualStrings(ctx.weld.zig_lib_dir, cache.lib_dir);
     try testing.expectEqualDeep(flags, cache.flags);
 }
 

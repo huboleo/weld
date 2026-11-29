@@ -4,6 +4,7 @@ const context = @import("context.zig");
 const script = @import("script.zig");
 const compile_commands = @import("compile_commands.zig");
 const zig_flags = @import("zig_flags.zig");
+const tooling = @import("tooling.zig");
 const Context = context.Context;
 const Language = context.Language;
 const fileExists = context.fileExists;
@@ -59,16 +60,25 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
         try ctx.out.print("note: '{s}' isn't a valid target name, using '{s}'\n", .{ directory_name, project_name });
     }
 
+    // Checked here with the other names, before anything is created. Only a library needs it: its
+    // name becomes a C identifier in the header.
+    const ident: ?[]const u8 = switch (options.project_type) {
+        .library => transformNameIntoIdentifier(ctx.arena, project_name) catch |err| switch (err) {
+            error.InvalidIdentifier => {
+                try ctx.err.print("project name '{s}' can't start with a digit\n", .{project_name});
+                return error.AlreadyReported;
+            },
+            else => return err,
+        },
+        .executable => null,
+    };
+
+    // init runs the new build script with Zig. After the checks, so a mistyped init never
+    // downloads anything, and before the first file, so a failed download leaves nothing behind.
+    try tooling.ensureZigIsInstalled(ctx);
+
     switch (options.project_type) {
         .library => {
-            const ident = transformNameIntoIdentifier(ctx.arena, project_name) catch |err| switch (err) {
-                error.InvalidIdentifier => {
-                    try ctx.err.print("project name '{s}' can't start with a digit\n", .{project_name});
-                    return error.AlreadyReported;
-                },
-                else => return err,
-            };
-
             try createDir(ctx, "src");
 
             const include_path = try std.fs.path.join(ctx.arena, &.{ "include", project_name });
@@ -97,8 +107,8 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
             const include_file_name = try std.mem.concat(ctx.arena, u8, &.{ project_name, include_file_extension });
             const src_file_name = try std.mem.concat(ctx.arena, u8, &.{ project_name, src_file_extension });
 
-            const include_file_content = try fillTemplate(ctx.arena, include_template, project_name, ident);
-            const src_file_content = try fillTemplate(ctx.arena, src_template, project_name, ident);
+            const include_file_content = try fillTemplate(ctx.arena, include_template, project_name, ident.?);
+            const src_file_content = try fillTemplate(ctx.arena, src_template, project_name, ident.?);
 
             const include_file_path = try std.fs.path.join(ctx.arena, &.{ include_path, include_file_name });
             const src_file_path = try std.fs.path.join(ctx.arena, &.{ "src", src_file_name });
@@ -574,7 +584,8 @@ test "run: a C library project gets a filled header and source" {
     defer arena.deinit();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(project_dir, &output.writer);
+    // A whole init compiles and runs the build script, so it needs a real Zig.
+    var ctx = context.testContextWithZig(project_dir, &output.writer);
     ctx.arena = arena.allocator();
 
     try run(ctx, &.{ "c", "--lib", "--no-git" });

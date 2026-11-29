@@ -49,8 +49,8 @@ fn writeRuntime(ctx: Context) !void {
 /// Compiler errors are shown to the user unchanged.
 fn compileRunner(ctx: Context, language: Language) !void {
     const argv: []const []const u8 = switch (language) {
-        .c => &.{ "zig", "cc", "-std=gnu17", "-isystem", runtime_include_dir, "build.c", runtime_lib_path, "-o", runner_path },
-        .@"c++" => &.{ "zig", "c++", "-std=c++23", "-isystem", runtime_include_dir, "build.cpp", runtime_bridge_path, runtime_lib_path, "-o", runner_path },
+        .c => &.{ ctx.weld.zig_exe, "cc", "-std=gnu17", "-isystem", runtime_include_dir, "build.c", runtime_lib_path, "-o", runner_path },
+        .@"c++" => &.{ ctx.weld.zig_exe, "c++", "-std=c++23", "-isystem", runtime_include_dir, "build.cpp", runtime_bridge_path, runtime_lib_path, "-o", runner_path },
     };
 
     const result = try std.process.run(ctx.arena, ctx.io, .{
@@ -135,6 +135,8 @@ pub fn findScript(ctx: Context) !Language {
 
 const testing = std.testing;
 const testContext = context.testContext;
+// For the tests that compile a build script.
+const testContextWithZig = context.testContextWithZig;
 
 test "writeRuntime: writes every file where the compiler expects it" {
     var tmp = testing.tmpDir(.{});
@@ -221,7 +223,7 @@ test "compileRunner: links a build script with the runtime" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
@@ -239,7 +241,7 @@ test "compileRunner: a script that doesn't compile shows the compiler's errors" 
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "void build(weld_build* b) { oops }" });
@@ -256,7 +258,7 @@ test "compileRunner: compiles build.cpp as C++23" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "build.cpp",
@@ -280,7 +282,7 @@ test "compileRunner: a C++ script that doesn't compile shows the compiler's erro
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "void build(weld::Build& b) { oops }" });
     try writeRuntime(ctx);
@@ -303,7 +305,7 @@ test "runRunner: a working script writes the description" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try prepareRunner(ctx, @embedFile("templates/build_exe.c"));
 
@@ -320,7 +322,7 @@ test "runRunner: a script that fails is reported" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     // NULL options: the runtime prints why (to the inherited stderr) and exits with 1.
     try prepareRunner(ctx,
@@ -338,7 +340,7 @@ test "runRunner: a script that crashes is reported" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     // `volatile` keeps the compiler from optimizing the bad write away.
     try prepareRunner(ctx,
@@ -359,7 +361,7 @@ fn expectScriptError(script: []const u8, message: []const u8) !void {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try prepareRunner(ctx, script);
 
@@ -421,7 +423,7 @@ test "readDescription: reads back what the build runner wrote" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try prepareRunner(ctx, @embedFile("templates/build_lib.c"));
     try runRunner(ctx);
@@ -477,7 +479,7 @@ test "describe: runs the build script and returns its targets" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
 
@@ -498,7 +500,7 @@ test "describe: runs a C++ build script and returns its targets" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     // The executable leaves the standards out, so it gets the runtime's defaults.
     try tmp.dir.writeFile(testing.io, .{
@@ -571,7 +573,7 @@ fn expectEveryField(script_name: []const u8, script: []const u8) !void {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    var ctx = testContextWithZig(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = script_name, .data = script });
 

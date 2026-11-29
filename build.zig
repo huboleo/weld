@@ -43,6 +43,14 @@ pub fn build(b: *std.Build) void {
 
     exe.root_module.addOptions("zig_release", zig_release);
 
+    // The Zig running this build, for the tests that compile something: it always exists and is
+    // the pinned version, unlike a zig on the PATH. Each machine gets its own paths. Untracked,
+    // because they're only strings: tracking would hash all of Zig's lib folder.
+    const test_zig = b.addOptions();
+    test_zig.addOptionPathUntracked("zig_exe", .zig_exe);
+    test_zig.addOptionPathUntracked("zig_lib_dir", .zig_lib);
+    exe.root_module.addOptions("test_zig", test_zig);
+
     b.installArtifact(exe);
 
     const runtime = b.addLibrary(.{

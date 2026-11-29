@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zig_release = @import("zig_release");
+const test_zig = @import("test_zig");
 const Io = std.Io;
 
 pub const Context = struct {
@@ -22,13 +23,22 @@ pub const Weld = struct {
     home_dir: []const u8,
     /// The pinned Zig's executable, inside home_dir.
     zig_exe: []const u8,
+    /// The pinned Zig's lib folder, inside home_dir. Zig's dry run prints header paths inside it.
+    zig_lib_dir: []const u8,
 
-    /// Finds weld's home and every path inside it.
-    pub fn resolve(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) !Weld {
-        const home_dir = try weldHome(arena, environ);
+    /// Creates weld's home `home` (from weldHome) if needed, and gives it and every path inside it
+    /// as absolute paths with symlinks resolved. Zig resolves its own location the same way, so
+    /// the paths it prints start with zig_lib_dir, and Zig can be run from any folder.
+    pub fn resolve(io: Io, arena: std.mem.Allocator, home: []const u8) !Weld {
+        var dir = try Io.Dir.cwd().createDirPathOpen(io, home, .{});
+        defer dir.close(io);
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const home_dir = try arena.dupe(u8, buffer[0..try dir.realPath(io, &buffer)]);
+
         return .{
             .home_dir = home_dir,
             .zig_exe = try std.fs.path.join(arena, &.{ home_dir, zig_exe_sub_path }),
+            .zig_lib_dir = try std.fs.path.join(arena, &.{ home_dir, zig_lib_sub_path }),
         };
     }
 };
@@ -36,8 +46,13 @@ pub const Weld = struct {
 /// The folder inside weld's home that holds every installed Zig version.
 pub const zig_dir_name = "zig";
 const zig_exe_name = if (builtin.os.tag == .windows) "zig.exe" else "zig";
+/// The pinned Zig's folder, relative to weld's home: zig/0.17.1.
+const zig_version_sub_path = zig_dir_name ++ std.fs.path.sep_str ++ zig_release.version;
 /// The pinned Zig's executable, relative to weld's home: zig/0.17.1/zig.
-const zig_exe_sub_path = zig_dir_name ++ std.fs.path.sep_str ++ zig_release.version ++ std.fs.path.sep_str ++ zig_exe_name;
+const zig_exe_sub_path = zig_version_sub_path ++ std.fs.path.sep_str ++ zig_exe_name;
+/// The pinned Zig's lib folder (its libc and libc++ headers, among others), relative to weld's
+/// home: zig/0.17.1/lib. It's next to the executable in Zig's archive.
+const zig_lib_sub_path = zig_version_sub_path ++ std.fs.path.sep_str ++ "lib";
 
 /// The folder where weld keeps its own files: WELD_HOME if it's set, otherwise the usual place
 /// for a program's data on this OS.
@@ -121,10 +136,20 @@ pub fn testContext(dir: Io.Dir, writer: *Io.Writer) Context {
         .weld = .{
             .home_dir = "weld-home",
             .zig_exe = "weld-home" ++ std.fs.path.sep_str ++ zig_exe_sub_path,
+            .zig_lib_dir = "weld-home" ++ std.fs.path.sep_str ++ zig_lib_sub_path,
         },
         .out = writer,
         .err = writer,
     };
+}
+
+/// Like testContext, but with the Zig running `zig build test` as the pinned Zig, for tests that
+/// really compile something. Never for tests that write at ctx.weld.zig_exe: that's a real Zig.
+pub fn testContextWithZig(dir: Io.Dir, writer: *Io.Writer) Context {
+    var ctx = testContext(dir, writer);
+    ctx.weld.zig_exe = test_zig.zig_exe;
+    ctx.weld.zig_lib_dir = test_zig.zig_lib_dir;
+    return ctx;
 }
 
 /// What weldHome gives on the OS the tests run on, with HOME and LOCALAPPDATA from testEnviron.
@@ -190,16 +215,52 @@ test "weldHome: an error when the variable it needs is missing" {
     try std.testing.expectError(error.HomeNotFound, weldHome(std.testing.allocator, &environ));
 }
 
-test "Weld.resolve: the pinned Zig is inside weld's home" {
-    var environ = try testEnviron();
-    defer environ.deinit();
-    try environ.put("WELD_HOME", "/opt/weld");
+test "testContextWithZig: points to a real Zig and its lib folder" {
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    const ctx = testContextWithZig(Io.Dir.cwd(), &output.writer);
 
+    try std.testing.expect(try fileExists(ctx, ctx.weld.zig_exe));
+    const std_zig = try std.fs.path.join(std.testing.allocator, &.{ ctx.weld.zig_lib_dir, "std", "std.zig" });
+    defer std.testing.allocator.free(std_zig);
+    try std.testing.expect(try fileExists(ctx, std_zig));
+}
+
+/// The path of `name` inside a test's tmp folder, relative to the current directory, like a
+/// relative WELD_HOME. std.testing.tmpDir puts its folders in .zig-cache/tmp/.
+fn tmpPath(arena: std.mem.Allocator, tmp: *const std.testing.TmpDir, name: []const u8) ![]const u8 {
+    return std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, name });
+}
+
+test "Weld.resolve: a relative home is created and becomes absolute, with the pinned Zig inside" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const weld = try Weld.resolve(arena.allocator(), &environ);
 
-    try std.testing.expectEqualStrings("/opt/weld", weld.home_dir);
-    const zig_exe = try std.fs.path.join(arena.allocator(), &.{ "/opt/weld", "zig", zig_release.version, zig_exe_name });
+    const weld = try Weld.resolve(std.testing.io, arena.allocator(), try tmpPath(arena.allocator(), &tmp, "home"));
+
+    try std.testing.expect(std.fs.path.isAbsolute(weld.home_dir));
+    try std.testing.expectEqualStrings("home", std.fs.path.basename(weld.home_dir));
+    try tmp.dir.access(std.testing.io, "home", .{});
+    const zig_exe = try std.fs.path.join(arena.allocator(), &.{ weld.home_dir, "zig", zig_release.version, zig_exe_name });
     try std.testing.expectEqualStrings(zig_exe, weld.zig_exe);
+    const zig_lib_dir = try std.fs.path.join(arena.allocator(), &.{ weld.home_dir, "zig", zig_release.version, "lib" });
+    try std.testing.expectEqualStrings(zig_lib_dir, weld.zig_lib_dir);
+}
+
+test "Weld.resolve: a symlink is resolved to the real folder" {
+    // Creating symlinks on Windows needs administrator rights or developer mode.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.createDirPath(std.testing.io, "real");
+    try tmp.dir.symLink(std.testing.io, "real", "link", .{ .is_directory = true });
+
+    const weld = try Weld.resolve(std.testing.io, arena.allocator(), try tmpPath(arena.allocator(), &tmp, "link"));
+
+    try std.testing.expectEqualStrings("real", std.fs.path.basename(weld.home_dir));
 }
