@@ -53,13 +53,18 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    // Always ReleaseSafe and stripped, whatever weld is built with: the runtime runs once per
+    // changed script, so speed doesn't matter, but its safety checks do (it reads what the
+    // user's C code passes in). Stripping the debug info makes it ~265 KB instead of ~3.2 MB,
+    // and it's the same bytes in every weld build.
     const runtime = b.addLibrary(.{
         .name = "weld_runtime",
         .linkage = .static,
         .root_module = b.createModule(.{
             .root_source_file = b.path("runtime/runtime.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = .ReleaseSafe,
+            .strip = true,
             .link_libc = true,
         }),
     });
@@ -100,9 +105,19 @@ pub fn build(b: *std.Build) void {
 
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
+    // A module of its own, so the tests use the normal mode (Debug unless -Doptimize says
+    // otherwise) and keep their debug info. The shipped ReleaseSafe library is still tested:
+    // weld's tests link it into build runners and run them.
     const runtime_tests = b.addTest(.{
-        .root_module = runtime.root_module,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("runtime/runtime.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
     });
+    runtime_tests.root_module.addImport("description", description);
+    runtime_tests.root_module.addImport("build_h", build_h.createModule());
 
     const run_runtime_tests = b.addRunArtifact(runtime_tests);
 
