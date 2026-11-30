@@ -12,12 +12,30 @@ pub const Sources = struct {
 };
 
 /// Finds the source files that `paths` stand for: a file stands for itself, a directory for
-/// every source under it, recursively.
+/// every source under it, recursively. A path starting with `!` is left out of the directories,
+/// but a file named on its own is always kept.
 pub fn expand(ctx: Context, paths: []const []const u8) !Sources {
     var files: std.ArrayList([]const u8) = .empty;
     var directories: std.ArrayList([]const u8) = .empty;
+    var excluded: std.ArrayList([]const u8) = .empty;
 
     for (paths) |path| {
+        if (!std.mem.startsWith(u8, path, "!")) continue;
+
+        const excluded_path = path[1..];
+        _ = ctx.cwd.statFile(ctx.io, excluded_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                try ctx.err.print("exclude '{s}' not found\n", .{excluded_path});
+                return error.AlreadyReported;
+            },
+            else => return err,
+        };
+        try excluded.append(ctx.arena, try std.fs.path.resolveAlloc(ctx.arena, &.{excluded_path}));
+    }
+
+    for (paths) |path| {
+        if (std.mem.startsWith(u8, path, "!")) continue;
+
         const stat = ctx.cwd.statFile(ctx.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => {
                 try ctx.err.print("source '{s}' not found\n", .{path});
@@ -33,15 +51,23 @@ pub fn expand(ctx: Context, paths: []const []const u8) !Sources {
             var dir = try ctx.cwd.openDir(ctx.io, path, .{ .iterate = true });
             defer dir.close(ctx.io);
 
-            var walker = try dir.walk(ctx.arena);
+            var walker = try dir.walkSelectively(ctx.arena);
             defer walker.deinit();
 
             while (try walker.next(ctx.io)) |entry| {
-                if (entry.kind != .file) continue;
-
-                if (isSource(entry.path)) {
-                    const file = try std.fs.path.resolveAlloc(ctx.arena, &.{ path, entry.path });
-                    try files.append(ctx.arena, file);
+                switch (entry.kind) {
+                    .directory => {
+                        const dir_path = try std.fs.path.resolveAlloc(ctx.arena, &.{ path, entry.path });
+                        // Entered only here, so an excluded directory is never read.
+                        if (!contains(excluded.items, dir_path)) try walker.enter(ctx.io, entry);
+                    },
+                    .file => {
+                        // Checked first, so only sources get a path built.
+                        if (!isSource(entry.path)) continue;
+                        const file = try std.fs.path.resolveAlloc(ctx.arena, &.{ path, entry.path });
+                        if (!contains(excluded.items, file)) try files.append(ctx.arena, file);
+                    },
+                    else => {},
                 }
             }
         } else {
@@ -275,4 +301,67 @@ test "expand: a named file that isn't a source is reported" {
 
     try testing.expectError(error.AlreadyReported, expand(ctx, &.{"notes.txt"}));
     try testing.expectEqualStrings("source 'notes.txt' has an unsupported file type\n", output.written());
+}
+
+test "expand: an excluded directory and an excluded file are left out" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp", "src/experimental/new.c", "src/old.c" });
+
+    const sources = try expand(ctx, &.{ "src/", "!src/experimental/", "!src/old.c" });
+
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
+}
+
+test "expand: an exclude matches however the path is written" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
+
+    const sources = try expand(ctx, &.{ "./src", "!src//net/" });
+
+    try testing.expectEqualDeep(@as([]const []const u8, &.{main_c}), sources.files);
+}
+
+test "expand: a missing exclude is reported" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try createFiles(tmp.dir, &.{"src/main.c"});
+
+    try testing.expectError(error.AlreadyReported, expand(ctx, &.{ "src/", "!src/exprimental/" }));
+    try testing.expectEqualStrings("exclude 'src/exprimental/' not found\n", output.written());
+}
+
+test "expand: a file or directory named on its own is kept, whatever the order" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp", "src/other.c" });
+
+    const sources = try expand(ctx, &.{ "!src/", "src/main.c", "!src/net/", "src/net/" });
+
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
 }
