@@ -62,6 +62,12 @@ pub fn describe(ctx: Context) !Description {
 fn writeRuntime(ctx: Context) !void {
     if (try context.fileExists(ctx, ctx.weld.runtime_dir)) return;
 
+    // So two welds don't write the same .tmp folder at once.
+    const lock = try context.lockInstall(ctx, ctx.weld.runtime_dir, "weld's runtime");
+    defer lock.close(ctx.io);
+    // Another weld may have installed it while this one waited for the lock.
+    if (try context.fileExists(ctx, ctx.weld.runtime_dir)) return;
+
     // Written into a .tmp folder that is renamed last, like the pinned Zig, so runtime_dir only
     // appears once every file is complete. A leftover from a crashed run is removed first.
     const tmp_path = try std.mem.concat(ctx.arena, u8, &.{ ctx.weld.runtime_dir, ".tmp" });

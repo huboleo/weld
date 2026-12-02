@@ -75,7 +75,7 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
 
     // init runs the new build script with Zig. After the checks, so a mistyped init never
     // downloads anything, and before the first file, so a failed download leaves nothing behind.
-    try tooling.ensureZigIsInstalled(ctx);
+    _ = try tooling.ensureZigIsInstalled(ctx);
 
     switch (options.project_type) {
         .library => {

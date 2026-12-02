@@ -23,12 +23,11 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
                 .zig => {
                     // zig_exe always has zig/<version>/ in it, so it has a parent folder.
                     const zig_dir = std.fs.path.dirname(ctx.weld.zig_exe).?;
-                    if (try context.fileExists(ctx, ctx.weld.zig_exe)) {
+                    if (try ensureZigIsInstalled(ctx)) {
+                        try ctx.out.print("installed Zig {s} into {s}\n", .{ zig_release.version, zig_dir });
+                    } else {
                         try ctx.out.print("Zig {s} is already installed in {s}\n", .{ zig_release.version, zig_dir });
-                        return;
                     }
-                    try installZig(ctx);
-                    try ctx.out.print("installed Zig {s} into {s}\n", .{ zig_release.version, zig_dir });
                 },
                 else => {
                     try ctx.err.print("installing other tools not supported yet\n", .{});
@@ -93,11 +92,20 @@ comptime {
     }
 }
 
-/// Installs the pinned Zig unless it's already there. Commands that run Zig call this first, so
-/// the code after it can use ctx.weld.zig_exe without checking.
-pub fn ensureZigIsInstalled(ctx: Context) !void {
-    if (try context.fileExists(ctx, ctx.weld.zig_exe)) return;
+/// Installs the pinned Zig unless it's already there, and returns whether it did. Commands that
+/// run Zig call this first, so the code after it can use ctx.weld.zig_exe without checking.
+pub fn ensureZigIsInstalled(ctx: Context) !bool {
+    if (try context.fileExists(ctx, ctx.weld.zig_exe)) return false;
+
+    // So two welds don't download and extract into the same files at once. zig_exe always has
+    // zig/<version>/ in it, so it has a parent folder.
+    const lock = try context.lockInstall(ctx, std.fs.path.dirname(ctx.weld.zig_exe).?, "Zig");
+    defer lock.close(ctx.io);
+    // Another weld may have installed it while this one waited for the lock.
+    if (try context.fileExists(ctx, ctx.weld.zig_exe)) return false;
+
     try installZig(ctx);
+    return true;
 }
 
 /// Downloads and extracts the pinned Zig into weld's home. It doesn't check whether it's already
@@ -351,7 +359,7 @@ test "ensureZigIsInstalled: does nothing when this Zig version is already instal
     try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(ctx.weld.zig_exe).?);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ctx.weld.zig_exe, .data = "installed" });
 
-    try ensureZigIsInstalled(ctx);
+    try std.testing.expect(!try ensureZigIsInstalled(ctx));
 
     var buffer: [16]u8 = undefined;
     try std.testing.expectEqualStrings("installed", try tmp.dir.readFile(std.testing.io, ctx.weld.zig_exe, &buffer));
