@@ -204,7 +204,8 @@ test "prepareArguments: every source directory gets its own -iquote, after the i
 }
 
 /// The runtime's include folder in testContext's weld home, as script.compileCommand gives it.
-const test_runtime_include = "weld-home" ++ std.fs.path.sep_str ++ "runtime" ++ std.fs.path.sep_str ++ "include";
+const test_runtime_include = "weld-home" ++ std.fs.path.sep_str ++ "runtime" ++ std.fs.path.sep_str ++
+    @import("runtime_hash").hash ++ std.fs.path.sep_str ++ "include";
 
 test "write: one entry for every file of every target" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

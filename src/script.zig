@@ -18,7 +18,8 @@ const runtime_include_sub_path = "include";
 const runtime_bridge_sub_path = "bridge.cpp";
 const runtime_lib_sub_path = "lib/libweld_runtime.a";
 
-/// Every file of the runtime with its contents, so writeRuntime writes them in one loop.
+/// Every file of the runtime with its contents, so writeRuntime writes them in one loop. The
+/// sub-paths must match runtime_files in build.zig, which hashes them into runtime_dir's name.
 const runtime_files = [_]struct { sub_path: []const u8, data: []const u8 }{
     // include/weld/, so <weld/build.h> resolves.
     .{ .sub_path = runtime_include_sub_path ++ "/weld/build.h", .data = build_h },
@@ -56,8 +57,8 @@ pub fn describe(ctx: Context) !Description {
 }
 
 /// Writes the embedded runtime into weld's home, read-only, where every project's build script
-/// is compiled against it. Temporary until fingerprinting exists (see PLAN.md): an existing
-/// runtime folder is used as it is, even if this weld's runtime is different.
+/// is compiled against it. An existing runtime_dir is left as it is: its name is the hash of
+/// exactly these files, so it can't hold a different runtime.
 fn writeRuntime(ctx: Context) !void {
     if (try context.fileExists(ctx, ctx.weld.runtime_dir)) return;
 

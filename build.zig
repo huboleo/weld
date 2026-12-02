@@ -90,6 +90,30 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addAnonymousImport("weld/build.hpp", .{ .root_source_file = b.path("include/weld/build.hpp") });
     exe.root_module.addAnonymousImport("bridge.cpp", .{ .root_source_file = b.path("runtime/bridge.cpp") });
 
+    // The runtime's hash names its folder in weld's home (<home>/runtime/<hash>/). A step, not
+    // addOption: the library only exists once it's compiled, after build.zig has run. Built for
+    // this machine, because it runs during the build.
+    const runtime_hash = b.addRunArtifact(b.addExecutable(.{
+        .name = "runtime_hash",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/runtime_hash.zig"),
+            .target = b.graph.host,
+        }),
+    }));
+    const runtime_hash_zig = runtime_hash.addOutputFileArg("runtime_hash.zig");
+    // The same sub-paths as runtime_files in src/script.zig: the layout is part of the hash.
+    const runtime_files = [_]struct { sub_path: []const u8, path: std.Build.LazyPath }{
+        .{ .sub_path = "include/weld/build.h", .path = b.path("include/weld/build.h") },
+        .{ .sub_path = "include/weld/build.hpp", .path = b.path("include/weld/build.hpp") },
+        .{ .sub_path = "bridge.cpp", .path = b.path("runtime/bridge.cpp") },
+        .{ .sub_path = "lib/libweld_runtime.a", .path = runtime.getEmittedBin() },
+    };
+    for (runtime_files) |file| {
+        runtime_hash.addArg(file.sub_path);
+        runtime_hash.addFileArg(file.path);
+    }
+    exe.root_module.addAnonymousImport("runtime_hash", .{ .root_source_file = runtime_hash_zig });
+
     const run_step = b.step("run", "Run the app");
 
     const run_cmd = b.addRunArtifact(exe);
