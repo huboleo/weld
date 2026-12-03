@@ -5,6 +5,8 @@ const script = @import("script.zig");
 const compile_commands = @import("compile_commands.zig");
 const zig_flags = @import("zig_flags.zig");
 const tooling = @import("tooling.zig");
+const Home = @import("Home.zig");
+const Zig = @import("Zig.zig");
 const Context = context.Context;
 const Language = context.Language;
 const fileExists = context.fileExists;
@@ -73,15 +75,31 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
         .executable => null,
     };
 
-    // init runs the new build script with Zig. After the checks, so a mistyped init never
-    // downloads anything, and before the first file, so a failed download leaves nothing behind.
-    _ = try tooling.ensureZigIsInstalled(ctx);
+    // After the checks, so a mistyped init never touches weld's home or downloads anything.
+    const home = try Home.resolve(ctx);
+    const zig = try Zig.init(ctx.arena, home, Zig.default_release);
+    try create(ctx, home, zig, .{ .options = options, .name = project_name, .ident = ident });
+}
 
-    switch (options.project_type) {
+/// What run has checked, and create writes.
+const NewProject = struct {
+    options: Options,
+    name: []const u8,
+    /// The name as a C identifier, only for a library: it's in the header.
+    ident: ?[]const u8,
+};
+
+/// Writes the new project and runs its build script once. Checks nothing: run has done that.
+fn create(ctx: Context, home: Home, zig: Zig, project: NewProject) !void {
+    // init runs the new build script with Zig. Before the first file, so a failed download leaves
+    // nothing behind.
+    _ = try tooling.ensureZigIsInstalled(ctx, zig);
+
+    switch (project.options.project_type) {
         .library => {
             try createDir(ctx, "src");
 
-            const include_path = try std.fs.path.join(ctx.arena, &.{ "include", project_name });
+            const include_path = try std.fs.path.join(ctx.arena, &.{ "include", project.name });
             try createDir(ctx, include_path);
 
             var include_template: []const u8 = undefined;
@@ -89,7 +107,7 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
             var src_file_extension: []const u8 = undefined;
             var include_file_extension: []const u8 = undefined;
 
-            switch (options.language) {
+            switch (project.options.language) {
                 .c => {
                     include_template = @embedFile("templates/lib.h");
                     src_template = @embedFile("templates/lib.c");
@@ -104,11 +122,11 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
                 },
             }
 
-            const include_file_name = try std.mem.concat(ctx.arena, u8, &.{ project_name, include_file_extension });
-            const src_file_name = try std.mem.concat(ctx.arena, u8, &.{ project_name, src_file_extension });
+            const include_file_name = try std.mem.concat(ctx.arena, u8, &.{ project.name, include_file_extension });
+            const src_file_name = try std.mem.concat(ctx.arena, u8, &.{ project.name, src_file_extension });
 
-            const include_file_content = try fillTemplate(ctx.arena, include_template, project_name, ident.?);
-            const src_file_content = try fillTemplate(ctx.arena, src_template, project_name, ident.?);
+            const include_file_content = try fillTemplate(ctx.arena, include_template, project.name, project.ident.?);
+            const src_file_content = try fillTemplate(ctx.arena, src_template, project.name, project.ident.?);
 
             const include_file_path = try std.fs.path.join(ctx.arena, &.{ include_path, include_file_name });
             const src_file_path = try std.fs.path.join(ctx.arena, &.{ "src", src_file_name });
@@ -118,21 +136,21 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
         },
         .executable => {
             try createDir(ctx, "src");
-            try writeMainFile(ctx, options.language);
+            try writeMainFile(ctx, project.options.language);
         },
     }
 
-    try writeBuildScript(ctx, options.language, options.project_type, project_name);
+    try writeBuildScript(ctx, project.options.language, project.options.project_type, project.name);
 
     // Runs the new build script once, so clangd works in the project right away.
     try writeClangd(ctx);
-    try writeClangFormat(ctx, options.language);
+    try writeClangFormat(ctx, project.options.language);
     try writeClangTidy(ctx);
-    const desc = try script.describe(ctx);
-    try compile_commands.write(ctx, desc, try zig_flags.get(ctx));
+    const desc = try script.describe(ctx, home, zig);
+    try compile_commands.write(ctx, home, desc, try zig_flags.get(ctx, home, zig));
     try ctx.out.print("wrote weld-out/compile_commands.json\n", .{});
 
-    if (options.git) {
+    if (project.options.git) {
         try initGit(ctx);
     }
 }
@@ -574,7 +592,7 @@ test "writeMainFile: writes src/main.cpp for C++" {
     try testing.expectEqualStrings(@embedFile("templates/main.cpp"), content);
 }
 
-test "run: a C library project gets a filled header and source" {
+test "create: a C library project gets a filled header and source" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var project_dir = try tmp.dir.createDirPathOpen(testing.io, "my-lib", .{});
@@ -585,10 +603,15 @@ test "run: a C library project gets a filled header and source" {
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
     // A whole init compiles and runs the build script, so it needs a real Zig.
-    var ctx = context.testContextWithZig(project_dir, &output.writer);
+    var ctx = testContext(project_dir, &output.writer);
     ctx.arena = arena.allocator();
 
-    try run(ctx, &.{ "c", "--lib", "--no-git" });
+    // What run gives create for `weld init c --lib --no-git` in a folder named my-lib.
+    try create(ctx, Home.for_tests, Zig.real_for_tests, .{
+        .options = .{ .language = .c, .project_type = .library, .git = false },
+        .name = "my-lib",
+        .ident = "my_lib",
+    });
 
     const header = try project_dir.readFileAlloc(testing.io, "include/my-lib/my-lib.h", testing.allocator, .limited(4096));
     defer testing.allocator.free(header);

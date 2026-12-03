@@ -5,13 +5,15 @@ const description = @import("description");
 const Context = context.Context;
 const Language = context.Language;
 const Description = description.Description;
+const Home = @import("Home.zig");
+const Zig = @import("Zig.zig");
 
 const runtime_lib = @embedFile("libweld_runtime.a");
 const build_h = @embedFile("weld/build.h");
 const build_hpp = @embedFile("weld/build.hpp");
 const bridge = @embedFile("bridge.cpp");
 
-// The runtime's files, relative to ctx.weld.runtime_dir (see writeRuntime).
+// The runtime's files, relative to home.runtime_dir (see writeRuntime).
 // The include folder is passed as -isystem, not -I: the headers are weld's, so like a system
 // header they get no warnings or clang-tidy hints in the user's project.
 const runtime_include_sub_path = "include";
@@ -47,11 +49,12 @@ fn isReadOnly(permissions: std.Io.File.Permissions) bool {
 const runner_path = "weld-out/build-runner" ++ builtin.target.exeFileExt();
 const description_path = "weld-out/description.json";
 
-/// Runs the project's build script and returns what it declared.
-pub fn describe(ctx: Context) !Description {
+/// Runs the project's build script, compiled by `zig` against the runtime in `home`, and returns
+/// what it declared.
+pub fn describe(ctx: Context, home: Home, zig: Zig) !Description {
     const language = try findScript(ctx);
-    try writeRuntime(ctx);
-    try compileRunner(ctx, language);
+    try writeRuntime(ctx, home);
+    try compileRunner(ctx, home, zig, language);
     try runRunner(ctx);
     return readDescription(ctx);
 }
@@ -59,18 +62,18 @@ pub fn describe(ctx: Context) !Description {
 /// Writes the embedded runtime into weld's home, read-only, where every project's build script
 /// is compiled against it. An existing runtime_dir is left as it is: its name is the hash of
 /// exactly these files, so it can't hold a different runtime.
-fn writeRuntime(ctx: Context) !void {
-    if (try context.fileExists(ctx, ctx.weld.runtime_dir)) return;
+fn writeRuntime(ctx: Context, home: Home) !void {
+    if (try context.fileExists(ctx, home.runtime_dir)) return;
 
     // So two welds don't write the same .tmp folder at once.
-    const lock = try context.lockInstall(ctx, ctx.weld.runtime_dir, "weld's runtime");
+    const lock = try context.lockInstall(ctx, home.runtime_dir, "weld's runtime");
     defer lock.close(ctx.io);
     // Another weld may have installed it while this one waited for the lock.
-    if (try context.fileExists(ctx, ctx.weld.runtime_dir)) return;
+    if (try context.fileExists(ctx, home.runtime_dir)) return;
 
     // Written into a .tmp folder that is renamed last, like the pinned Zig, so runtime_dir only
     // appears once every file is complete. A leftover from a crashed run is removed first.
-    const tmp_path = try std.mem.concat(ctx.arena, u8, &.{ ctx.weld.runtime_dir, ".tmp" });
+    const tmp_path = try std.mem.concat(ctx.arena, u8, &.{ home.runtime_dir, ".tmp" });
     ctx.cwd.deleteTree(ctx.io, tmp_path) catch {};
     var tmp_dir = try ctx.cwd.createDirPathOpen(ctx.io, tmp_path, .{});
     defer {
@@ -84,25 +87,25 @@ fn writeRuntime(ctx: Context) !void {
         try tmp_dir.setFilePermissions(ctx.io, file.sub_path, read_only, .{});
     }
 
-    try std.Io.Dir.rename(ctx.cwd, tmp_path, ctx.cwd, ctx.weld.runtime_dir, ctx.io);
+    try std.Io.Dir.rename(ctx.cwd, tmp_path, ctx.cwd, home.runtime_dir, ctx.io);
 }
 
-/// The path of a runtime file or folder, from its path relative to runtime_dir.
-fn runtimePath(ctx: Context, sub_path: []const u8) ![]const u8 {
-    return std.fs.path.join(ctx.arena, &.{ ctx.weld.runtime_dir, sub_path });
+/// The path of a runtime file or folder, from its path relative to home.runtime_dir.
+fn runtimePath(ctx: Context, home: Home, sub_path: []const u8) ![]const u8 {
+    return std.fs.path.join(ctx.arena, &.{ home.runtime_dir, sub_path });
 }
 
 /// Compiles the project's build script and links it with the runtime (written by writeRuntime) into the build runner.
 /// Compiler errors are shown to the user unchanged.
-fn compileRunner(ctx: Context, language: Language) !void {
+fn compileRunner(ctx: Context, home: Home, zig: Zig, language: Language) !void {
     // The compiler doesn't create the runner's folder itself.
     try ctx.cwd.createDirPath(ctx.io, comptime std.fs.path.dirname(runner_path).?);
 
-    const include_dir = try runtimePath(ctx, runtime_include_sub_path);
-    const lib_path = try runtimePath(ctx, runtime_lib_sub_path);
+    const include_dir = try runtimePath(ctx, home, runtime_include_sub_path);
+    const lib_path = try runtimePath(ctx, home, runtime_lib_sub_path);
     const argv: []const []const u8 = switch (language) {
-        .c => &.{ ctx.weld.zig_exe, "cc", "-std=gnu17", "-isystem", include_dir, "build.c", lib_path, "-o", runner_path },
-        .@"c++" => &.{ ctx.weld.zig_exe, "c++", "-std=c++23", "-isystem", include_dir, "build.cpp", try runtimePath(ctx, runtime_bridge_sub_path), lib_path, "-o", runner_path },
+        .c => &.{ zig.exe, "cc", "-std=gnu17", "-isystem", include_dir, "build.c", lib_path, "-o", runner_path },
+        .@"c++" => &.{ zig.exe, "c++", "-std=c++23", "-isystem", include_dir, "build.cpp", try runtimePath(ctx, home, runtime_bridge_sub_path), lib_path, "-o", runner_path },
     };
 
     const result = try std.process.run(ctx.arena, ctx.io, .{
@@ -119,8 +122,8 @@ fn compileRunner(ctx: Context, language: Language) !void {
 
 /// The build script's command as clangd should see it: the same flags as in compileRunner,
 /// without the runtime library and the output, which only matter for linking.
-pub fn compileCommand(ctx: Context, language: Language) ![]const []const u8 {
-    const include_dir = try runtimePath(ctx, runtime_include_sub_path);
+pub fn compileCommand(ctx: Context, home: Home, language: Language) ![]const []const u8 {
+    const include_dir = try runtimePath(ctx, home, runtime_include_sub_path);
     // The list holds a runtime value, so it lives on this function's stack: it's copied into the
     // arena before it's returned.
     return ctx.arena.dupe([]const u8, switch (language) {
@@ -190,8 +193,7 @@ pub fn findScript(ctx: Context) !Language {
 
 const testing = std.testing;
 const testContext = context.testContext;
-// For the tests that compile a build script.
-const testContextWithZig = context.testContextWithZig;
+// The tests that compile a build script use Zig.real_for_tests.
 
 test "writeRuntime: writes every file into weld's home, read-only" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -203,17 +205,17 @@ test "writeRuntime: writes every file into weld's home, read-only" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
-    try writeRuntime(ctx);
+    try writeRuntime(ctx, Home.for_tests);
 
     for (runtime_files) |file| {
-        const path = try runtimePath(ctx, file.sub_path);
+        const path = try runtimePath(ctx, Home.for_tests, file.sub_path);
         try testing.expectEqualStrings(file.data, try tmp.dir.readFileAlloc(testing.io, path, ctx.arena, .unlimited));
         try testing.expect(isReadOnly((try tmp.dir.statFile(testing.io, path, .{})).permissions));
     }
     // Every static library (ar archive) starts with this signature.
     try testing.expect(std.mem.startsWith(u8, runtime_lib, "!<arch>\n"));
     // Only the finished folder is left.
-    try testing.expect(!try context.fileExists(ctx, try std.mem.concat(ctx.arena, u8, &.{ ctx.weld.runtime_dir, ".tmp" })));
+    try testing.expect(!try context.fileExists(ctx, try std.mem.concat(ctx.arena, u8, &.{ Home.for_tests.runtime_dir, ".tmp" })));
 }
 
 test "writeRuntime: an existing runtime folder is left as it is" {
@@ -225,13 +227,13 @@ test "writeRuntime: an existing runtime folder is left as it is" {
     defer output.deinit();
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, ctx.weld.runtime_dir);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = try runtimePath(ctx, "marker"), .data = "old" });
+    try tmp.dir.createDirPath(testing.io, Home.for_tests.runtime_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = try runtimePath(ctx, Home.for_tests, "marker"), .data = "old" });
 
-    try writeRuntime(ctx);
+    try writeRuntime(ctx, Home.for_tests);
 
-    try tmp.dir.access(testing.io, try runtimePath(ctx, "marker"), .{});
-    try testing.expect(!try context.fileExists(ctx, try runtimePath(ctx, runtime_bridge_sub_path)));
+    try tmp.dir.access(testing.io, try runtimePath(ctx, Home.for_tests, "marker"), .{});
+    try testing.expect(!try context.fileExists(ctx, try runtimePath(ctx, Home.for_tests, runtime_bridge_sub_path)));
 }
 
 test "findScript: build.c gives c" {
@@ -292,13 +294,13 @@ test "compileRunner: links a build script with the runtime" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
-    try writeRuntime(ctx);
+    try writeRuntime(ctx, Home.for_tests);
 
-    try compileRunner(ctx, .c);
+    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, .c);
 
     try testing.expect(try context.fileExists(ctx, runner_path));
 }
@@ -310,13 +312,13 @@ test "compileRunner: a script that doesn't compile shows the compiler's errors" 
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "void build(weld_build* b) { oops }" });
-    try writeRuntime(ctx);
+    try writeRuntime(ctx, Home.for_tests);
 
-    try testing.expectError(error.AlreadyReported, compileRunner(ctx, .c));
+    try testing.expectError(error.AlreadyReported, compileRunner(ctx, Home.for_tests, Zig.real_for_tests, .c));
     try testing.expect(std.mem.indexOf(u8, output.written(), "error:") != null);
 }
 
@@ -327,7 +329,7 @@ test "compileRunner: compiles build.cpp as C++23" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "build.cpp",
@@ -337,9 +339,9 @@ test "compileRunner: compiles build.cpp as C++23" {
         \\void build(weld::Build&) {}
         ,
     });
-    try writeRuntime(ctx);
+    try writeRuntime(ctx, Home.for_tests);
 
-    try compileRunner(ctx, .@"c++");
+    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, .@"c++");
 
     try testing.expect(try context.fileExists(ctx, runner_path));
 }
@@ -351,20 +353,20 @@ test "compileRunner: a C++ script that doesn't compile shows the compiler's erro
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "void build(weld::Build& b) { oops }" });
-    try writeRuntime(ctx);
+    try writeRuntime(ctx, Home.for_tests);
 
-    try testing.expectError(error.AlreadyReported, compileRunner(ctx, .@"c++"));
+    try testing.expectError(error.AlreadyReported, compileRunner(ctx, Home.for_tests, Zig.real_for_tests, .@"c++"));
     try testing.expect(std.mem.indexOf(u8, output.written(), "error:") != null);
 }
 
 /// Writes `script` as build.c and compiles it into the build runner.
 fn prepareRunner(ctx: Context, script: []const u8) !void {
     try ctx.cwd.writeFile(ctx.io, .{ .sub_path = "build.c", .data = script });
-    try writeRuntime(ctx);
-    try compileRunner(ctx, .c);
+    try writeRuntime(ctx, Home.for_tests);
+    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, .c);
 }
 
 test "runRunner: a working script writes the description" {
@@ -374,7 +376,7 @@ test "runRunner: a working script writes the description" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try prepareRunner(ctx, @embedFile("templates/build_exe.c"));
 
@@ -391,7 +393,7 @@ test "runRunner: a script that fails is reported" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     // NULL options: the runtime prints why (to the inherited stderr) and exits with 1.
     try prepareRunner(ctx,
@@ -409,7 +411,7 @@ test "runRunner: a script that crashes is reported" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     // `volatile` keeps the compiler from optimizing the bad write away.
     try prepareRunner(ctx,
@@ -430,7 +432,7 @@ fn expectScriptError(script: []const u8, message: []const u8) !void {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try prepareRunner(ctx, script);
 
@@ -492,7 +494,7 @@ test "readDescription: reads back what the build runner wrote" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try prepareRunner(ctx, @embedFile("templates/build_lib.c"));
     try runRunner(ctx);
@@ -548,11 +550,11 @@ test "describe: runs the build script and returns its targets" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
 
-    const desc = try describe(ctx);
+    const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests);
 
     try testing.expectEqual(1, desc.targets.len);
     try testing.expectEqual(.executable, desc.targets[0].kind);
@@ -569,7 +571,7 @@ test "describe: runs a C++ build script and returns its targets" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     // The executable leaves the standards out, so it gets the runtime's defaults.
     try tmp.dir.writeFile(testing.io, .{
@@ -589,7 +591,7 @@ test "describe: runs a C++ build script and returns its targets" {
         ,
     });
 
-    const desc = try describe(ctx);
+    const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests);
 
     try testing.expectEqual(2, desc.targets.len);
 
@@ -642,11 +644,11 @@ fn expectEveryField(script_name: []const u8, script: []const u8) !void {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContextWithZig(tmp.dir, &output.writer);
+    var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = script_name, .data = script });
 
-    const desc = try describe(ctx);
+    const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests);
 
     try testing.expectEqualDeep(@as([]const description.Target, &every_field_targets), desc.targets);
 }
@@ -669,6 +671,6 @@ test "describe: a directory without a build script writes nothing" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
-    try testing.expectError(error.AlreadyReported, describe(ctx));
+    try testing.expectError(error.AlreadyReported, describe(ctx, Home.for_tests, Zig.real_for_tests));
     try testing.expect(!try context.fileExists(ctx, "weld-out"));
 }

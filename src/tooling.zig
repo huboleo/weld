@@ -1,8 +1,9 @@
 const std = @import("std");
-const zig_release = @import("zig_release");
 const builtin = @import("builtin");
 const context = @import("context.zig");
 const Context = context.Context;
+const Home = @import("Home.zig");
+const Zig = @import("Zig.zig");
 
 const Tool = enum { zig, clangd, @"clang-tidy", @"clang-format" };
 
@@ -21,12 +22,12 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
         .install => |tool| {
             switch (tool) {
                 .zig => {
-                    // zig_exe always has zig/<version>/ in it, so it has a parent folder.
-                    const zig_dir = std.fs.path.dirname(ctx.weld.zig_exe).?;
-                    if (try ensureZigIsInstalled(ctx)) {
-                        try ctx.out.print("installed Zig {s} into {s}\n", .{ zig_release.version, zig_dir });
+                    const home = try Home.resolve(ctx);
+                    const zig = try Zig.init(ctx.arena, home, Zig.default_release);
+                    if (try ensureZigIsInstalled(ctx, zig)) {
+                        try ctx.out.print("installed Zig {s} into {s}\n", .{ zig.release.version, zig.dir });
                     } else {
-                        try ctx.out.print("Zig {s} is already installed in {s}\n", .{ zig_release.version, zig_dir });
+                        try ctx.out.print("Zig {s} is already installed in {s}\n", .{ zig.release.version, zig.dir });
                     }
                 },
                 else => {
@@ -42,11 +43,13 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
             };
             switch (t) {
                 .zig => {
-                    if (!try context.fileExists(ctx, ctx.weld.zig_exe)) {
-                        try ctx.err.print("Zig {s} is not installed, run weld tooling install zig\n", .{zig_release.version});
+                    const home = try Home.resolve(ctx);
+                    const zig = try Zig.init(ctx.arena, home, Zig.default_release);
+                    if (!try context.fileExists(ctx, zig.exe)) {
+                        try ctx.err.print("Zig {s} is not installed, run weld tooling install zig\n", .{zig.release.version});
                         return error.AlreadyReported;
                     }
-                    try ctx.out.print("{s}\n", .{ctx.weld.zig_exe});
+                    try ctx.out.print("{s}\n", .{zig.exe});
                 },
                 else => {
                     try ctx.err.print("check for other tools not implemented yet\n", .{});
@@ -83,44 +86,45 @@ fn parseCommand(args: []const [:0]const u8) ?Command {
     };
 }
 
-/// The downloaded archive's own name, e.g. zig-aarch64-macos-0.17.1.tar.xz.
-const archive_name = std.fs.path.basename(zig_release.tarball);
 const archive_extension = if (builtin.os.tag == .windows) ".zip" else ".tar.xz";
 comptime {
-    if (!std.mem.endsWith(u8, archive_name, archive_extension)) {
-        @compileError("expected a " ++ archive_extension ++ " archive, got " ++ archive_name);
+    const default_archive = std.fs.path.basename(Zig.default_release.tarball);
+    if (!std.mem.endsWith(u8, default_archive, archive_extension)) {
+        @compileError("expected a " ++ archive_extension ++ " archive, got " ++ default_archive);
     }
 }
 
-/// Installs the pinned Zig unless it's already there, and returns whether it did. Commands that
-/// run Zig call this first, so the code after it can use ctx.weld.zig_exe without checking.
-pub fn ensureZigIsInstalled(ctx: Context) !bool {
-    if (try context.fileExists(ctx, ctx.weld.zig_exe)) return false;
+/// Installs `zig` unless it's already there, and returns whether it did. Commands that run Zig
+/// call this first, so the code after it can use zig.exe without checking.
+pub fn ensureZigIsInstalled(ctx: Context, zig: Zig) !bool {
+    if (try context.fileExists(ctx, zig.exe)) return false;
 
-    // So two welds don't download and extract into the same files at once. zig_exe always has
-    // zig/<version>/ in it, so it has a parent folder.
-    const lock = try context.lockInstall(ctx, std.fs.path.dirname(ctx.weld.zig_exe).?, "Zig");
+    // So two welds don't download and extract into the same files at once.
+    const lock = try context.lockInstall(ctx, zig.dir, "Zig");
     defer lock.close(ctx.io);
     // Another weld may have installed it while this one waited for the lock.
-    if (try context.fileExists(ctx, ctx.weld.zig_exe)) return false;
+    if (try context.fileExists(ctx, zig.exe)) return false;
 
-    try installZig(ctx);
+    try installZig(ctx, zig);
     return true;
 }
 
-/// Downloads and extracts the pinned Zig into weld's home. It doesn't check whether it's already
+/// Downloads and extracts zig.release into zig.dir. It doesn't check whether it's already
 /// installed: see ensureZigIsInstalled.
-fn installZig(ctx: Context) !void {
-    const zig_path = try std.fs.path.join(ctx.arena, &.{ ctx.weld.home_dir, context.zig_dir_name });
-    var zig_dir = try ctx.cwd.createDirPathOpen(ctx.io, zig_path, .{});
+fn installZig(ctx: Context, zig: Zig) !void {
+    // zig.dir is always <home>/zig/<version>, so it has a parent folder.
+    var zig_dir = try ctx.cwd.createDirPathOpen(ctx.io, std.fs.path.dirname(zig.dir).?, .{});
     defer zig_dir.close(ctx.io);
 
+    // The downloaded archive's own name, e.g. zig-aarch64-macos-0.17.1.tar.xz.
+    const archive_name = std.fs.path.basename(zig.release.tarball);
+
     // To stderr: it has no buffer, so the line shows up before the download starts.
-    try ctx.err.print("downloading {s}...\n", .{zig_release.tarball});
+    try ctx.err.print("downloading {s}...\n", .{zig.release.tarball});
 
     // TODO: add the URL of the manual installation guide to both messages once the documentation
     // exists.
-    download(ctx, zig_dir, archive_name, zig_release.tarball, zig_release.shasum) catch |err| {
+    download(ctx, zig_dir, archive_name, zig.release.tarball, zig.release.shasum) catch |err| {
         switch (err) {
             error.ChecksumMismatch => try ctx.err.print(
                 "the downloaded {s} isn't the file weld expects (its checksum doesn't match), so it was deleted. Try again with 'weld tooling install zig', or install Zig by hand following the manual installation guide\n",
@@ -128,7 +132,7 @@ fn installZig(ctx: Context) !void {
             ),
             else => try ctx.err.print(
                 "couldn't download {s}: {t}. Try again with 'weld tooling install zig', or install Zig by hand following the manual installation guide\n",
-                .{ zig_release.tarball, err },
+                .{ zig.release.tarball, err },
             ),
         }
         return error.AlreadyReported;
@@ -137,7 +141,7 @@ fn installZig(ctx: Context) !void {
     defer zig_dir.deleteFile(ctx.io, archive_name) catch {};
 
     // Left over if an earlier install crashed halfway, so it's removed before starting again.
-    const tmp_name = zig_release.version ++ ".tmp";
+    const tmp_name = try std.mem.concat(ctx.arena, u8, &.{ zig.release.version, ".tmp" });
     zig_dir.deleteTree(ctx.io, tmp_name) catch {};
     var tmp_dir = try zig_dir.createDirPathOpen(ctx.io, tmp_name, .{});
     defer {
@@ -157,7 +161,7 @@ fn installZig(ctx: Context) !void {
     // The archive holds one folder named like the archive itself. Renaming it is the last step,
     // so the version folder only appears once everything is extracted.
     const top_folder = archive_name[0 .. archive_name.len - archive_extension.len];
-    try std.Io.Dir.rename(tmp_dir, top_folder, zig_dir, zig_release.version, ctx.io);
+    try std.Io.Dir.rename(tmp_dir, top_folder, zig_dir, zig.release.version, ctx.io);
 }
 
 fn download(ctx: Context, dir: std.Io.Dir, file_name: []const u8, url: []const u8, shasum: []const u8) !void {
@@ -352,17 +356,18 @@ test "ensureZigIsInstalled: does nothing when this Zig version is already instal
     defer arena.deinit();
     var ctx = context.testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
+    const zig = Zig.fake_for_tests;
 
-    // testContext puts weld's home at weld-home/ inside tmp, so zig_exe is a path inside tmp too.
-    // The fake executable makes the version folder non-empty: if installZig ran anyway, its final
-    // rename onto this folder would fail.
-    try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(ctx.weld.zig_exe).?);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ctx.weld.zig_exe, .data = "installed" });
+    // fake_for_tests is a relative path, so the fake executable lands inside tmp. It makes the
+    // version folder non-empty: if installZig ran anyway, its final rename onto this folder
+    // would fail.
+    try tmp.dir.createDirPath(std.testing.io, zig.dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = zig.exe, .data = "installed" });
 
-    try std.testing.expect(!try ensureZigIsInstalled(ctx));
+    try std.testing.expect(!try ensureZigIsInstalled(ctx, zig));
 
     var buffer: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("installed", try tmp.dir.readFile(std.testing.io, ctx.weld.zig_exe, &buffer));
+    try std.testing.expectEqualStrings("installed", try tmp.dir.readFile(std.testing.io, zig.exe, &buffer));
     try std.testing.expectEqualStrings("", output.written());
 }
 
@@ -391,12 +396,23 @@ test "run: invalid arguments print the usage" {
     try std.testing.expect(std.mem.endsWith(u8, output.written(), usage));
 }
 
+// The run tests below resolve weld's home themselves, from WELD_HOME = Home.for_tests.dir. It's
+// relative to ctx.cwd, the test's tmp folder, so the home they resolve is the same folder as
+// Home.for_tests, and Zig.fake_for_tests is where they look for Zig.
+
 test "run: check zig without Zig installed is an error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    const ctx = context.testContext(tmp.dir, &output.writer);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("WELD_HOME", Home.for_tests.dir);
+    var ctx = context.testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    ctx.environ = &environ;
 
     try std.testing.expectError(error.AlreadyReported, run(ctx, &.{ "check", "zig" }));
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "weld tooling install zig") != null);
@@ -407,13 +423,23 @@ test "run: check zig prints where Zig is installed" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    const ctx = context.testContext(tmp.dir, &output.writer);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("WELD_HOME", Home.for_tests.dir);
+    var ctx = context.testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    ctx.environ = &environ;
 
-    try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(ctx.weld.zig_exe).?);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ctx.weld.zig_exe, .data = "installed" });
+    try tmp.dir.createDirPath(std.testing.io, Zig.fake_for_tests.dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = Zig.fake_for_tests.exe, .data = "installed" });
 
     try run(ctx, &.{ "check", "zig" });
-    try std.testing.expectEqualStrings(ctx.weld.zig_exe, std.mem.trimEnd(u8, output.written(), "\n"));
+    // The resolved home is absolute, so the printed path is the absolute form of the fake one.
+    const printed = std.mem.trimEnd(u8, output.written(), "\n");
+    try std.testing.expect(std.fs.path.isAbsolute(printed));
+    try std.testing.expect(std.mem.endsWith(u8, printed, std.fs.path.sep_str ++ Zig.fake_for_tests.exe));
 }
 
 test "run: install zig when it's already installed says so and downloads nothing" {
@@ -421,12 +447,19 @@ test "run: install zig when it's already installed says so and downloads nothing
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    const ctx = context.testContext(tmp.dir, &output.writer);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("WELD_HOME", Home.for_tests.dir);
+    var ctx = context.testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    ctx.environ = &environ;
 
-    try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(ctx.weld.zig_exe).?);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ctx.weld.zig_exe, .data = "installed" });
+    try tmp.dir.createDirPath(std.testing.io, Zig.fake_for_tests.dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = Zig.fake_for_tests.exe, .data = "installed" });
 
     try run(ctx, &.{ "install", "zig" });
-    try std.testing.expect(std.mem.startsWith(u8, output.written(), "Zig " ++ zig_release.version ++ " is already installed in "));
+    try std.testing.expect(std.mem.startsWith(u8, output.written(), "Zig " ++ Zig.default_release.version ++ " is already installed in "));
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "downloading") == null);
 }

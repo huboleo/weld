@@ -3,6 +3,7 @@ const context = @import("context.zig");
 const description = @import("description");
 const paths = @import("paths.zig");
 const script = @import("script.zig");
+const Home = @import("Home.zig");
 
 const Context = context.Context;
 const Description = description.Description;
@@ -20,7 +21,8 @@ const Entry = struct {
 /// that the tests don't depend on the machine's Zig.
 const ZigFlags = @import("zig_flags.zig").Flags;
 
-pub fn write(ctx: Context, desc: Description, zig_flags: ZigFlags) !void {
+/// `home` holds the runtime the build script's entry points to.
+pub fn write(ctx: Context, home: Home, desc: Description, zig_flags: ZigFlags) !void {
     const directory = try ctx.cwd.realPathFileAlloc(ctx.io, ".", ctx.arena);
     var entries: std.ArrayList(Entry) = .empty;
 
@@ -33,7 +35,7 @@ pub fn write(ctx: Context, desc: Description, zig_flags: ZigFlags) !void {
             .@"c++" => "build.cpp",
         },
         .arguments = try std.mem.concat(ctx.arena, []const u8, &.{
-            try script.compileCommand(ctx, language),
+            try script.compileCommand(ctx, home, language),
             switch (language) {
                 .c => zig_flags.c_files,
                 .@"c++" => zig_flags.cpp_files,
@@ -203,9 +205,8 @@ test "prepareArguments: every source directory gets its own -iquote, after the i
     );
 }
 
-/// The runtime's include folder in testContext's weld home, as script.compileCommand gives it.
-const test_runtime_include = "weld-home" ++ std.fs.path.sep_str ++ "runtime" ++ std.fs.path.sep_str ++
-    @import("runtime_hash").hash ++ std.fs.path.sep_str ++ "include";
+/// The runtime's include folder in Home.for_tests, as script.compileCommand gives it.
+const test_runtime_include = Home.for_tests.runtime_dir ++ std.fs.path.sep_str ++ "include";
 
 test "write: one entry for every file of every target" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -221,7 +222,7 @@ test "write: one entry for every file of every target" {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = "" });
     }
 
-    try write(ctx, .{
+    try write(ctx, Home.for_tests, .{
         .version = description.current_version,
         .targets = &.{
             testTarget(&.{"src/"}, &.{"include/"}),
@@ -261,7 +262,7 @@ test "write: a build.cpp gets clang++ and C++23" {
     try tmp.dir.createDirPath(testing.io, "weld-out");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
 
-    try write(ctx, .{ .version = description.current_version, .targets = &.{} }, test_zig_flags);
+    try write(ctx, Home.for_tests, .{ .version = description.current_version, .targets = &.{} }, test_zig_flags);
 
     const json = try tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
     const entries = try std.json.parseFromSliceLeaky([]const Entry, ctx.arena, json, .{});
@@ -286,7 +287,7 @@ test "write: a missing source is reported and no file is written" {
     try tmp.dir.createDirPath(testing.io, "weld-out");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
 
-    try testing.expectError(error.AlreadyReported, write(ctx, .{
+    try testing.expectError(error.AlreadyReported, write(ctx, Home.for_tests, .{
         .version = description.current_version,
         .targets = &.{testTarget(&.{"src/"}, &.{})},
     }, test_zig_flags));
