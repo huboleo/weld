@@ -43,12 +43,10 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
             };
             switch (t) {
                 .zig => {
-                    const home = try Home.resolve(ctx);
-                    const zig = try Zig.init(ctx.arena, home, Zig.default_release);
-                    if (!try context.fileExists(ctx, zig.exe)) {
-                        try ctx.err.print("Zig {s} is not installed, run weld tooling install zig\n", .{zig.release.version});
+                    const zig = try findInstalledZig(ctx) orelse {
+                        try ctx.err.print("Zig {s} is not installed, run weld tooling install zig\n", .{Zig.default_release.version});
                         return error.AlreadyReported;
-                    }
+                    };
                     try ctx.out.print("{s}\n", .{zig.exe});
                 },
                 else => {
@@ -92,6 +90,14 @@ comptime {
     if (!std.mem.endsWith(u8, default_archive, archive_extension)) {
         @compileError("expected a " ++ archive_extension ++ " archive, got " ++ default_archive);
     }
+}
+
+/// The default Zig if it's installed. Uses Home.find, so asking never creates weld's home: without
+/// a home, Zig isn't installed either.
+fn findInstalledZig(ctx: Context) !?Zig {
+    const home = try Home.find(ctx) orelse return null;
+    const zig = try Zig.init(ctx.arena, home, Zig.default_release);
+    return if (try context.fileExists(ctx, zig.exe)) zig else null;
 }
 
 /// Installs `zig` unless it's already there, and returns whether it did. Commands that run Zig
@@ -416,6 +422,8 @@ test "run: check zig without Zig installed is an error" {
 
     try std.testing.expectError(error.AlreadyReported, run(ctx, &.{ "check", "zig" }));
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "weld tooling install zig") != null);
+    // Only asking: weld's home wasn't created.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, Home.for_tests.dir, .{}));
 }
 
 test "run: check zig prints where Zig is installed" {

@@ -25,8 +25,22 @@ const runtime_sub_path = runtime_dir_name ++ std.fs.path.sep_str ++ runtime_hash
 /// Finds weld's home (see weldHome), creates it if needed, and gives its paths as absolute paths
 /// with symlinks resolved. Zig resolves its own location the same way, so the paths it prints
 /// start with the paths inside the home, and Zig can be run from any folder. Prints its own
-/// error message when the home can't be found or used.
+/// error message when the home can't be found or used. For commands that install or write.
 pub fn resolve(ctx: Context) !Home {
+    // Never null: with create set, a missing home is created.
+    const home = try open(ctx, true);
+    return home.?;
+}
+
+/// Like resolve, but never creates the home: null when it doesn't exist yet. For commands that
+/// only ask: without a home, nothing is installed either.
+pub fn find(ctx: Context) !?Home {
+    return open(ctx, false);
+}
+
+/// Finds weld's home and opens it, creating it first if `create` is set. Null only when it's
+/// missing and `create` isn't set. Prints its own error messages.
+fn open(ctx: Context, create: bool) !?Home {
     const path = weldHome(ctx.arena, ctx.environ) catch |err| switch (err) {
         error.HomeNotFound => {
             try ctx.err.print(
@@ -37,7 +51,8 @@ pub fn resolve(ctx: Context) !Home {
         },
         else => return err,
     };
-    const dir = realHome(ctx, path) catch |err| {
+    const dir = realHome(ctx, path, create) catch |err| {
+        if (err == error.FileNotFound and !create) return null;
         try ctx.err.print(
             "weld can't use {s} to keep its files: {t}. Set WELD_HOME to a folder weld can write to\n",
             .{ path, err },
@@ -51,9 +66,12 @@ pub fn resolve(ctx: Context) !Home {
     };
 }
 
-/// Creates the folder `path` if needed and gives its real path.
-fn realHome(ctx: Context, path: []const u8) ![]const u8 {
-    var dir = try ctx.cwd.createDirPathOpen(ctx.io, path, .{});
+/// Opens the folder `path`, creating it first if `create` is set, and gives its real path.
+fn realHome(ctx: Context, path: []const u8, create: bool) ![]const u8 {
+    var dir = if (create)
+        try ctx.cwd.createDirPathOpen(ctx.io, path, .{})
+    else
+        try ctx.cwd.openDir(ctx.io, path, .{});
     defer dir.close(ctx.io);
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     return ctx.arena.dupe(u8, buffer[0..try dir.realPath(ctx.io, &buffer)]);
@@ -254,4 +272,44 @@ test "resolve: an error when WELD_HOME is a file" {
     // The error's name differs between OSes, so only the parts around it are checked.
     try std.testing.expect(std.mem.startsWith(u8, output.written(), "weld can't use home to keep its files: "));
     try std.testing.expect(std.mem.endsWith(u8, output.written(), ". Set WELD_HOME to a folder weld can write to\n"));
+}
+
+test "find: a missing home is null and isn't created" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("WELD_HOME", "home");
+    var ctx = context.testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    ctx.environ = &environ;
+
+    try std.testing.expectEqual(null, try find(ctx));
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "home", .{}));
+    try std.testing.expectEqualStrings("", output.written());
+}
+
+test "find: an existing home gives the same paths as resolve" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var environ: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("WELD_HOME", "home");
+    var ctx = context.testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    ctx.environ = &environ;
+
+    const resolved = try resolve(ctx);
+    const found = (try find(ctx)).?;
+
+    try std.testing.expectEqualDeep(resolved, found);
 }
