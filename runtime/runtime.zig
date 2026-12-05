@@ -26,6 +26,7 @@ const LibraryOptions = extern struct {
     name: ?[*:0]const u8,
     sources: WeldStrings,
     includes: WeldStrings,
+    public_includes: WeldStrings,
     c_standard: c_uint,
     cpp_standard: c_uint,
 };
@@ -37,7 +38,16 @@ const Options = union(description.Target.Kind) {
 
 const Build = struct {
     arena: std.mem.Allocator,
-    targets: std.ArrayList(*description.Target) = .empty,
+    targets: std.ArrayList(description.Target) = .empty,
+    links: std.ArrayList(description.Link) = .empty,
+};
+
+/// What a script's `weld_executable*` and `weld_library*` point to: a target, by its position in
+/// its build. The script gets a handle instead of the target itself, because `targets` moves its
+/// items when it grows, while a handle never moves.
+const Handle = struct {
+    build: *Build,
+    index: u32,
 };
 
 extern fn build(b: *Build) void;
@@ -82,13 +92,11 @@ fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
 
     build(&b);
 
-    const targets = b.arena.alloc(description.Target, b.targets.items.len) catch @panic("out of memory");
-
-    for (b.targets.items, targets) |t, *slot| {
-        slot.* = t.*;
-    }
-
-    const bytes = std.json.Stringify.valueAlloc(b.arena, description.Description{ .version = description.current_version, .targets = targets }, .{}) catch @panic("out of memory");
+    const bytes = std.json.Stringify.valueAlloc(b.arena, description.Description{
+        .version = description.current_version,
+        .targets = b.targets.items,
+        .links = b.links.items,
+    }, .{}) catch @panic("out of memory");
 
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
@@ -104,7 +112,7 @@ fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
     return 0;
 }
 
-fn addTarget(b: *Build, options: Options) !*description.Target {
+fn addTarget(b: *Build, options: Options) !*Handle {
     switch (options) {
         // Compiled once per kind: o is that kind's options struct, kind is known at compile time.
         inline else => |o, kind| {
@@ -133,32 +141,98 @@ fn addTarget(b: *Build, options: Options) !*description.Target {
 
             const includes = try copyStrings(b.arena, o.includes, .{ .function = function, .target = name, .field = "includes" });
 
+            const public_includes = if (kind == .library)
+                try copyStrings(b.arena, o.public_includes, .{ .function = function, .target = name, .field = "public_includes" })
+            else
+                &.{};
+
             const c_standard = toStandard(description.CStandard, o.c_standard, .gnu17, .{ .function = function, .target = name, .field = "c_standard" });
             const cpp_standard = toStandard(description.CppStandard, o.cpp_standard, .@"c++23", .{ .function = function, .target = name, .field = "cpp_standard" });
 
-            const target = try b.arena.create(description.Target);
-            target.* = .{
+            try b.targets.append(b.arena, .{
                 .kind = kind,
                 .name = name,
                 .sources = sources,
                 .includes = includes,
+                .public_includes = public_includes,
                 .c_standard = c_standard,
                 .cpp_standard = cpp_standard,
-            };
-            try b.targets.append(b.arena, target);
-            return target;
+            });
+
+            const handle = try b.arena.create(Handle);
+            handle.* = .{ .build = b, .index = @intCast(b.targets.items.len - 1) };
+            return handle;
         },
     }
 }
 
-export fn weld_add_executable(b: *Build, options: ?*const ExecutableOptions) *description.Target {
+export fn weld_add_executable(b: *Build, options: ?*const ExecutableOptions) *Handle {
     const o = options orelse fail("weld_add_executable: options is NULL", .{});
     return addTarget(b, .{ .executable = o.* }) catch @panic("out of memory");
 }
 
-export fn weld_add_library(b: *Build, options: ?*const LibraryOptions) *description.Target {
+export fn weld_add_library(b: *Build, options: ?*const LibraryOptions) *Handle {
     const o = options orelse fail("weld_add_library: options is NULL", .{});
     return addTarget(b, .{ .library = o.* }) catch @panic("out of memory");
+}
+
+/// Records that `target` links `lib`, by their positions in the build. `kind` is the kind of target
+/// the calling function takes.
+fn link(comptime kind: description.Target.Kind, maybe_target: ?*Handle, maybe_lib: ?*Handle) !void {
+    const function = "weld_" ++ @tagName(kind) ++ "_link";
+    const target = maybe_target orelse fail("{s}: target is NULL", .{function});
+    const lib = maybe_lib orelse fail("{s}: lib is NULL", .{function});
+
+    const b = target.build;
+    const target_name = b.targets.items[target.index].name;
+    const lib_name = b.targets.items[lib.index].name;
+
+    // In C, passing the wrong kind of handle is only a warning, so both kinds are checked here.
+    if (b.targets.items[target.index].kind != kind) {
+        const expected = switch (kind) {
+            .executable => "an executable",
+            .library => "a library",
+        };
+        fail("{s}(\"{s}\"): \"{s}\" is not {s}", .{ function, target_name, target_name, expected });
+    }
+    if (b.targets.items[lib.index].kind != .library) {
+        fail("{s}(\"{s}\"): \"{s}\" is not a library, only libraries can be linked", .{ function, target_name, lib_name });
+    }
+
+    if (target.index == lib.index) {
+        fail("{s}(\"{s}\"): a library can't link itself", .{ function, target_name });
+    }
+    var visited: std.bit_set.Dynamic = try .initEmpty(b.arena, b.targets.items.len);
+    if (reaches(b, lib.index, target.index, &visited)) {
+        fail("{s}(\"{s}\"): \"{s}\" already links \"{s}\", directly or through other libraries, so this link would make a cycle", .{ function, target_name, lib_name, target_name });
+    }
+
+    // Already linked: a second call adds nothing, so it's ignored.
+    for (b.links.items) |existing| {
+        if (existing.from == target.index and existing.to == lib.index) return;
+    }
+    try b.links.append(b.arena, .{ .from = target.index, .to = lib.index });
+}
+
+/// Whether `to` can be reached from `from` by following links. `visited` marks the targets
+/// already walked, so each one is walked at most once.
+fn reaches(b: *const Build, from: u32, to: u32, visited: *std.bit_set.Dynamic) bool {
+    if (from == to) return true;
+    if (visited.isSet(from)) return false;
+    visited.set(from);
+
+    for (b.links.items) |existing| {
+        if (existing.from == from and reaches(b, existing.to, to, visited)) return true;
+    }
+    return false;
+}
+
+export fn weld_executable_link(target: ?*Handle, lib: ?*Handle) void {
+    link(.executable, target, lib) catch @panic("out of memory");
+}
+
+export fn weld_library_link(target: ?*Handle, lib: ?*Handle) void {
+    link(.library, target, lib) catch @panic("out of memory");
 }
 
 /// Copies a C list of strings into the arena, so nothing points into the

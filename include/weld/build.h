@@ -44,7 +44,7 @@ typedef struct {
     // A path starting with '!' is left out: {"src/", "!src/experimental/"}. A file or directory
     // named on its own is always kept, and a missing excluded path is an error.
     weld_strings sources;
-    // Optional.
+    // Optional. Searched for #include <...>, only by this target's own files.
     weld_strings includes;
     // Optional, WELD_C_GNU17 if left out.
     weld_c_standard c_standard;
@@ -52,11 +52,14 @@ typedef struct {
     weld_cpp_standard cpp_standard;
 } weld_executable_options;
 
-// The same fields as weld_executable_options.
+// The fields of weld_executable_options, plus public_includes.
 typedef struct {
     const char* name;
     weld_strings sources;
     weld_strings includes;
+    // Optional. Like includes, but also used by every target that links this library, directly or
+    // through other libraries.
+    weld_strings public_includes;
     weld_c_standard c_standard;
     weld_cpp_standard cpp_standard;
 } weld_library_options;
@@ -70,6 +73,12 @@ typedef struct weld_build weld_build;
 weld_executable* weld_add_executable(weld_build* b, const weld_executable_options* options);
 
 weld_library* weld_add_library(weld_build* b, const weld_library_options* options);
+
+// target links lib, and gets lib's public_includes. Linking the same library twice does nothing. A
+// link that would make a cycle (a library ending up linking itself) stops the script.
+void weld_executable_link(weld_executable* target, weld_library* lib);
+
+void weld_library_link(weld_library* target, weld_library* lib);
 
 void build(weld_build* b);
 

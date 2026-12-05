@@ -438,7 +438,7 @@ test "writeBuildScript: writes the template for the language and project type, w
         \\    b.add_library({
         \\        .name = "shapes",
         \\        .sources = {"src/"},
-        \\        .includes = {"include/"},
+        \\        .public_includes = {"include/"},
         \\        .cpp_standard = weld::CppStandard::cpp23,
         \\    });
         \\}
@@ -637,6 +637,8 @@ test "create: a C library project gets a filled header and source" {
     try testing.expect(std.mem.indexOf(u8, commands, "\"file\": \"build.c\"") != null);
     const my_lib_c = "src" ++ std.fs.path.sep_str ++ "my-lib.c";
     try testing.expect(std.mem.indexOf(u8, commands, "\"file\": \"" ++ my_lib_c ++ "\"") != null);
+    // include/ is a public include now, and the library's own files still get it.
+    try testing.expect(std.mem.indexOf(u8, commands, "\"include/\"") != null);
 
     // Zig's flags reached the entries, so clangd reads them with Zig's headers.
     try testing.expect(std.mem.indexOf(u8, commands, "\"--target=") != null);

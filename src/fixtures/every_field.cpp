@@ -3,7 +3,7 @@
 #include <weld/build.hpp>
 
 void build(weld::Build& b) {
-    b.add_executable({
+    auto tool = b.add_executable({
         .name = "tool",
         .sources = {"tool/", "extra/tool_main.c"},
         .includes = {"tool/include/", "shared/"},
@@ -11,11 +11,24 @@ void build(weld::Build& b) {
         .cpp_standard = weld::CppStandard::cpp17,
     });
 
-    b.add_library({
+    auto shapes = b.add_library({
         .name = "shapes",
         .sources = {"lib/", "extra/circle.c", "extra/square.c"},
         .includes = {"include/", "third_party/"},
+        .public_includes = {"api/", "shapes/include/"},
         .c_standard = weld::CStandard::gnu23,
         .cpp_standard = weld::CppStandard::cpp20,
     });
+
+    auto math = b.add_library({
+        .name = "math",
+        .sources = {"math/", "extra/vec.c"},
+        .includes = {"math/internal/"},
+        .public_includes = {"math/include/"},
+        .c_standard = weld::CStandard::c17,
+        .cpp_standard = weld::CppStandard::cpp14,
+    });
+
+    shapes.link(math);
+    tool.link(shapes);
 }

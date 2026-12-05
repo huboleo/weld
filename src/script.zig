@@ -487,6 +487,94 @@ test "runtime: a target without sources is reported" {
     , "weld_add_executable(\"app\"): sources is missing\n");
 }
 
+test "runtime: a NULL handle in a link is reported" {
+    try expectScriptError(
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_executable_options o = { .name = "app", .sources = WELD_LIST("src/") };
+        \\    weld_executable_link(weld_add_executable(b, &o), NULL);
+        \\}
+    , "weld_executable_link: lib is NULL\n");
+}
+
+test "runtime: a link from the wrong kind of target is reported" {
+    try expectScriptError(
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_library_options o = { .name = "shapes", .sources = WELD_LIST("lib/") };
+        \\    weld_library* shapes = weld_add_library(b, &o);
+        \\    weld_executable_link((weld_executable*)shapes, shapes);
+        \\}
+    , "weld_executable_link(\"shapes\"): \"shapes\" is not an executable\n");
+}
+
+test "runtime: linking an executable is reported" {
+    try expectScriptError(
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_executable_options a = { .name = "app", .sources = WELD_LIST("src/") };
+        \\    weld_executable* app = weld_add_executable(b, &a);
+        \\    weld_executable_options t = { .name = "tool", .sources = WELD_LIST("tool/") };
+        \\    weld_executable* tool = weld_add_executable(b, &t);
+        \\    weld_executable_link(app, (weld_library*)tool);
+        \\}
+    , "weld_executable_link(\"app\"): \"tool\" is not a library, only libraries can be linked\n");
+}
+
+test "runtime: a library linking itself is reported" {
+    try expectScriptError(
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_library_options o = { .name = "shapes", .sources = WELD_LIST("lib/") };
+        \\    weld_library* shapes = weld_add_library(b, &o);
+        \\    weld_library_link(shapes, shapes);
+        \\}
+    , "weld_library_link(\"shapes\"): a library can't link itself\n");
+}
+
+test "runtime: a link that would make a cycle is reported" {
+    try expectScriptError(
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_library_options s = { .name = "shapes", .sources = WELD_LIST("shapes/") };
+        \\    weld_library* shapes = weld_add_library(b, &s);
+        \\    weld_library_options g = { .name = "geometry", .sources = WELD_LIST("geometry/") };
+        \\    weld_library* geometry = weld_add_library(b, &g);
+        \\    weld_library_options m = { .name = "math", .sources = WELD_LIST("math/") };
+        \\    weld_library* math = weld_add_library(b, &m);
+        \\    weld_library_link(shapes, geometry);
+        \\    weld_library_link(geometry, math);
+        \\    weld_library_link(math, shapes);
+        \\}
+    , "weld_library_link(\"math\"): \"shapes\" already links \"math\", directly or through other libraries, so this link would make a cycle\n");
+}
+
+test "runtime: linking the same library twice records it once" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try prepareRunner(ctx,
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_library_options m = { .name = "math", .sources = WELD_LIST("math/") };
+        \\    weld_library* math = weld_add_library(b, &m);
+        \\    weld_executable_options a = { .name = "app", .sources = WELD_LIST("src/") };
+        \\    weld_executable* app = weld_add_executable(b, &a);
+        \\    weld_executable_link(app, math);
+        \\    weld_executable_link(app, math);
+        \\}
+    );
+    try runRunner(ctx);
+
+    const desc = try readDescription(ctx);
+    try testing.expectEqualDeep(@as([]const description.Link, &.{.{ .from = 1, .to = 0 }}), desc.links);
+}
+
 test "readDescription: reads back what the build runner wrote" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -508,8 +596,9 @@ test "readDescription: reads back what the build runner wrote" {
     try testing.expectEqualStrings("WELD_NAME", target.name);
     try testing.expectEqual(1, target.sources.len);
     try testing.expectEqualStrings("src/", target.sources[0]);
-    try testing.expectEqual(1, target.includes.len);
-    try testing.expectEqualStrings("include/", target.includes[0]);
+    try testing.expectEqual(0, target.includes.len);
+    try testing.expectEqual(1, target.public_includes.len);
+    try testing.expectEqualStrings("include/", target.public_includes[0]);
 }
 
 test "readDescription: a different version is reported" {
@@ -522,7 +611,7 @@ test "readDescription: a different version is reported" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = description_path, .data = "{\"version\":0,\"targets\":[]}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = description_path, .data = "{\"version\":0,\"targets\":[],\"links\":[]}" });
 
     try testing.expectError(error.AlreadyReported, readDescription(ctx));
     try testing.expectEqualStrings("weld-out/description.json has version 0, expected 1\n", output.written());
@@ -623,6 +712,7 @@ const every_field_targets = [_]description.Target{
         .name = "tool",
         .sources = &.{ "tool/", "extra/tool_main.c" },
         .includes = &.{ "tool/include/", "shared/" },
+        .public_includes = &.{},
         .c_standard = .c11,
         .cpp_standard = .@"c++17",
     },
@@ -631,12 +721,30 @@ const every_field_targets = [_]description.Target{
         .name = "shapes",
         .sources = &.{ "lib/", "extra/circle.c", "extra/square.c" },
         .includes = &.{ "include/", "third_party/" },
+        .public_includes = &.{ "api/", "shapes/include/" },
         .c_standard = .gnu23,
         .cpp_standard = .@"c++20",
     },
+    .{
+        .kind = .library,
+        .name = "math",
+        .sources = &.{ "math/", "extra/vec.c" },
+        .includes = &.{"math/internal/"},
+        .public_includes = &.{"math/include/"},
+        .c_standard = .c17,
+        .cpp_standard = .@"c++14",
+    },
 };
 
-/// Runs `script` as the project's `script_name` and checks that it declares every_field_targets.
+/// The links every_field.c and every_field.cpp make, in the order they make them: shapes links
+/// math, then tool links shapes.
+const every_field_links = [_]description.Link{
+    .{ .from = 1, .to = 2 },
+    .{ .from = 0, .to = 1 },
+};
+
+/// Runs `script` as the project's `script_name` and checks that it declares every_field_targets
+/// and every_field_links.
 fn expectEveryField(script_name: []const u8, script: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -651,6 +759,7 @@ fn expectEveryField(script_name: []const u8, script: []const u8) !void {
     const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests);
 
     try testing.expectEqualDeep(@as([]const description.Target, &every_field_targets), desc.targets);
+    try testing.expectEqualDeep(@as([]const description.Link, &every_field_links), desc.links);
 }
 
 test "describe: every field of every weld_* call reaches the description, from C" {

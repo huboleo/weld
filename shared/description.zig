@@ -12,6 +12,13 @@ pub const Description = struct {
     /// silently counting as the current version.
     version: u32,
     targets: []const Target,
+    links: []const Link,
+};
+
+/// targets[from] links targets[to]. Indices into Description.targets.
+pub const Link = struct {
+    from: u32,
+    to: u32,
 };
 
 pub const Target = struct {
@@ -19,6 +26,7 @@ pub const Target = struct {
     name: []const u8,
     sources: []const []const u8,
     includes: []const []const u8,
+    public_includes: []const []const u8,
     c_standard: CStandard,
     cpp_standard: CppStandard,
 

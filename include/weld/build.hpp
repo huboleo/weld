@@ -34,24 +34,14 @@ struct ExecutableOptions {
     CppStandard cpp_standard = {};
 };
 
-// The same fields as ExecutableOptions.
+// The fields of ExecutableOptions, plus public_includes (see weld_library_options in build.h).
 struct LibraryOptions {
     std::string name = {};
     std::vector<std::string> sources = {};
     std::vector<std::string> includes = {};
+    std::vector<std::string> public_includes = {};
     CStandard c_standard = {};
     CppStandard cpp_standard = {};
-};
-
-class Executable {
-  public:
-    explicit Executable(weld_executable* raw) : raw_(raw) {}
-    weld_executable* raw() const {
-        return raw_;
-    }
-
-  private:
-    weld_executable* raw_;
 };
 
 class Library {
@@ -61,8 +51,27 @@ class Library {
         return raw_;
     }
 
+    void link(Library lib) const {
+        weld_library_link(raw_, lib.raw());
+    }
+
   private:
     weld_library* raw_;
+};
+
+class Executable {
+  public:
+    explicit Executable(weld_executable* raw) : raw_(raw) {}
+    weld_executable* raw() const {
+        return raw_;
+    }
+
+    void link(Library lib) const {
+        weld_executable_link(raw_, lib.raw());
+    }
+
+  private:
+    weld_executable* raw_;
 };
 
 namespace internal {
@@ -110,10 +119,12 @@ class Build {
     Library add_library(const LibraryOptions& options) {
         internal::CStrings sources(options.sources);
         internal::CStrings includes(options.includes);
+        internal::CStrings public_includes(options.public_includes);
         weld_library_options c = {
             .name = internal::c_name(options.name),
             .sources = sources.get(),
             .includes = includes.get(),
+            .public_includes = public_includes.get(),
             .c_standard = static_cast<weld_c_standard>(options.c_standard),
             .cpp_standard = static_cast<weld_cpp_standard>(options.cpp_standard),
         };

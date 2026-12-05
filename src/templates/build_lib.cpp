@@ -4,7 +4,7 @@ void build(weld::Build& b) {
     b.add_library({
         .name = "WELD_NAME",
         .sources = {"src/"},
-        .includes = {"include/"},
+        .public_includes = {"include/"},
         .cpp_standard = weld::CppStandard::cpp23,
     });
 }

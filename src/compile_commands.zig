@@ -43,11 +43,12 @@ pub fn write(ctx: Context, home: Home, desc: Description, zig_flags: ZigFlags) !
         }),
     });
 
-    for (desc.targets) |target| {
+    for (desc.targets, 0..) |target, index| {
         const sources = try paths.expand(ctx, target.sources);
+        const linked_includes = try linkedIncludes(ctx.arena, desc, @intCast(index));
 
         for (sources.files) |file| {
-            const arguments = try prepareArguments(ctx, target, sources.directories, zig_flags, file);
+            const arguments = try prepareArguments(ctx, target, linked_includes, sources.directories, zig_flags, file);
             const entry: Entry = .{
                 .directory = directory,
                 .file = file,
@@ -65,10 +66,38 @@ pub fn write(ctx: Context, home: Home, desc: Description, zig_flags: ZigFlags) !
     });
 }
 
+/// The public includes of every library that `desc.targets[index]` links, directly or through
+/// other libraries. Each library counts once: the ones it links itself first, then theirs, and so
+/// on.
+fn linkedIncludes(arena: std.mem.Allocator, desc: Description, index: u32) ![]const []const u8 {
+    var includes: std.ArrayList([]const u8) = .empty;
+    var visited: std.bit_set.Dynamic = try .initEmpty(arena, desc.targets.len);
+    visited.set(index);
+
+    // Targets found but not walked yet. `next` moves forward through it while new ones are added
+    // at the end.
+    var queue: std.ArrayList(u32) = .empty;
+    try queue.append(arena, index);
+
+    var next: usize = 0;
+    while (next < queue.items.len) : (next += 1) {
+        const from = queue.items[next];
+        for (desc.links) |link| {
+            if (link.from != from or visited.isSet(link.to)) continue;
+            visited.set(link.to);
+            try queue.append(arena, link.to);
+            try includes.appendSlice(arena, desc.targets[link.to].public_includes);
+        }
+    }
+
+    return includes.items;
+}
+
+/// `linked_includes` are the public includes of the libraries the target links (`linkedIncludes`).
 /// `source_directories` are the target's directory entries in `sources`. Each one becomes
 /// `-iquote`, so `#include "net/http.h"` works from any depth below it, while `<...>` includes
 /// never pick up a project file.
-fn prepareArguments(ctx: Context, target: Target, source_directories: []const []const u8, zig_flags: ZigFlags, file: []const u8) ![]const []const u8 {
+fn prepareArguments(ctx: Context, target: Target, linked_includes: []const []const u8, source_directories: []const []const u8, zig_flags: ZigFlags, file: []const u8) ![]const []const u8 {
     var arguments: std.ArrayList([]const u8) = .empty;
     const is_c = std.mem.eql(u8, std.fs.path.extension(file), ".c");
 
@@ -83,9 +112,12 @@ fn prepareArguments(ctx: Context, target: Target, source_directories: []const []
     try arguments.append(ctx.arena, "-c");
     try arguments.append(ctx.arena, file);
 
-    for (target.includes) |include| {
-        try arguments.append(ctx.arena, "-I");
-        try arguments.append(ctx.arena, include);
+    // A target's own files use its public includes too, not only the targets that link it.
+    for ([_][]const []const u8{ target.includes, target.public_includes, linked_includes }) |list| {
+        for (list) |include| {
+            try arguments.append(ctx.arena, "-I");
+            try arguments.append(ctx.arena, include);
+        }
     }
 
     for (source_directories) |directory| {
@@ -117,6 +149,7 @@ fn testTarget(sources: []const []const u8, includes: []const []const u8) Target 
         .name = "app",
         .sources = sources,
         .includes = includes,
+        .public_includes = &.{},
         .c_standard = .gnu17,
         .cpp_standard = .@"c++23",
     };
@@ -133,7 +166,7 @@ fn expectArguments(expected: []const []const u8, target: Target, source_director
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
-    try testing.expectEqualDeep(expected, try prepareArguments(ctx, target, source_directories, no_zig_flags, file));
+    try testing.expectEqualDeep(expected, try prepareArguments(ctx, target, &.{}, source_directories, no_zig_flags, file));
 }
 
 const no_zig_flags: ZigFlags = .{ .c_files = &.{}, .cpp_files = &.{} };
@@ -154,11 +187,11 @@ test "prepareArguments: Zig's flags for the file's language come last" {
 
     try testing.expectEqualDeep(
         @as([]const []const u8, &.{ "clang", "-std=gnu17", "-c", "main.c", "--zig-c" }),
-        try prepareArguments(ctx, target, &.{}, test_zig_flags, "main.c"),
+        try prepareArguments(ctx, target, &.{}, &.{}, test_zig_flags, "main.c"),
     );
     try testing.expectEqualDeep(
         @as([]const []const u8, &.{ "clang++", "-std=c++23", "-c", "main.cpp", "--zig-cpp" }),
-        try prepareArguments(ctx, target, &.{}, test_zig_flags, "main.cpp"),
+        try prepareArguments(ctx, target, &.{}, &.{}, test_zig_flags, "main.cpp"),
     );
 }
 
@@ -196,6 +229,63 @@ test "prepareArguments: every include gets its own -I, in order" {
     );
 }
 
+test "prepareArguments: a target's own public includes get -I too, after its includes" {
+    var target = testTarget(&.{}, &.{"internal/"});
+    target.public_includes = &.{"include/"};
+
+    try expectArguments(
+        &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "internal/", "-I", "include/" },
+        target,
+        &.{},
+        "main.c",
+    );
+}
+
+test "prepareArguments: linked libraries' includes come after the target's own" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    var target = testTarget(&.{}, &.{"internal/"});
+    target.public_includes = &.{"include/"};
+
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "internal/", "-I", "include/", "-I", "shapes/include/" }),
+        try prepareArguments(ctx, target, &.{"shapes/include/"}, &.{}, no_zig_flags, "main.c"),
+    );
+}
+
+test "linkedIncludes: follows links through the chain, and counts every library once" {
+    // app links shapes and ui, which both link math: math is reached twice, but listed once.
+    const includes = [_][]const u8{ "app/", "shapes/", "ui/", "math/" };
+    var targets: [4]Target = undefined;
+    for (&targets, 0..) |*target, i| {
+        target.* = testTarget(&.{}, &.{});
+        target.public_includes = includes[i .. i + 1];
+    }
+    const desc: Description = .{
+        .version = description.current_version,
+        .targets = &targets,
+        .links = &.{
+            .{ .from = 0, .to = 1 },
+            .{ .from = 0, .to = 2 },
+            .{ .from = 1, .to = 3 },
+            .{ .from = 2, .to = 3 },
+        },
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "shapes/", "ui/", "math/" }), try linkedIncludes(arena.allocator(), desc, 0));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"math/"}), try linkedIncludes(arena.allocator(), desc, 1));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{}), try linkedIncludes(arena.allocator(), desc, 3));
+}
+
 test "prepareArguments: every source directory gets its own -iquote, after the includes" {
     try expectArguments(
         &.{ "clang", "-std=gnu17", "-c", "src/main.c", "-I", "include/", "-iquote", "src", "-iquote", "lib" },
@@ -228,6 +318,7 @@ test "write: one entry for every file of every target" {
             testTarget(&.{"src/"}, &.{"include/"}),
             testTarget(&.{"net/"}, &.{}),
         },
+        .links = &.{},
     }, test_zig_flags);
 
     // The path is spelled out because clangd only finds a file with exactly this name.
@@ -262,7 +353,7 @@ test "write: a build.cpp gets clang++ and C++23" {
     try tmp.dir.createDirPath(testing.io, "weld-out");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
 
-    try write(ctx, Home.for_tests, .{ .version = description.current_version, .targets = &.{} }, test_zig_flags);
+    try write(ctx, Home.for_tests, .{ .version = description.current_version, .targets = &.{}, .links = &.{} }, test_zig_flags);
 
     const json = try tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
     const entries = try std.json.parseFromSliceLeaky([]const Entry, ctx.arena, json, .{});
@@ -290,6 +381,7 @@ test "write: a missing source is reported and no file is written" {
     try testing.expectError(error.AlreadyReported, write(ctx, Home.for_tests, .{
         .version = description.current_version,
         .targets = &.{testTarget(&.{"src/"}, &.{})},
+        .links = &.{},
     }, test_zig_flags));
 
     try testing.expectEqualStrings("source 'src/' not found\n", output.written());
