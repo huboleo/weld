@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const zig_release = @import("zig_release");
 const test_zig = @import("test_zig");
 const Home = @import("Home.zig");
 
@@ -25,12 +24,41 @@ pub const Release = struct {
     shasum: []const u8,
 };
 
-/// The release this weld was built with (build.zig). Later, a lockfile can choose another one.
-pub const default_release: Release = .{
-    .version = zig_release.version,
-    .tarball = zig_release.tarball,
-    .shasum = zig_release.shasum,
+/// The shape of zig-releases.zon.
+const ReleasesFile = struct {
+    default: []const u8,
+    releases: []const struct {
+        version: []const u8,
+        platforms: []const struct {
+            name: []const u8,
+            tarball: []const u8,
+            shasum: []const u8,
+        },
+    },
 };
+
+/// The Zig versions weld supports, written by `zig build update-zig-releases`.
+const releases_file: ReleasesFile = @import("zig-releases.zon");
+
+/// The platform weld is compiled for, named like in zig-releases.zon, e.g. "aarch64-macos".
+const platform = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag);
+
+/// The release weld installs when a project doesn't choose one.
+pub const default_release: Release = findRelease(releases_file.default).?;
+
+/// The release of `version` for this platform, or null when weld doesn't support it.
+pub fn findRelease(version: []const u8) ?Release {
+    for (releases_file.releases) |release| {
+        if (!std.mem.eql(u8, release.version, version)) continue;
+
+        for (release.platforms) |p| {
+            if (std.mem.eql(u8, p.name, platform)) {
+                return .{ .version = release.version, .tarball = p.tarball, .shasum = p.shasum };
+            }
+        }
+    }
+    return null;
+}
 
 /// The folder inside weld's home that holds every installed Zig version.
 const dir_name = "zig";
@@ -75,6 +103,13 @@ test "init: the same paths as fake_for_tests" {
 
     const zig = try init(arena.allocator(), Home.for_tests, default_release);
     try std.testing.expectEqualDeep(fake_for_tests, zig);
+}
+
+test "findRelease: the default version, and null for one weld doesn't support" {
+    const release = findRelease(releases_file.default).?;
+    try std.testing.expectEqualStrings(releases_file.default, release.version);
+    try std.testing.expect(std.mem.indexOf(u8, release.tarball, platform) != null);
+    try std.testing.expectEqual(null, findRelease("0.0.0"));
 }
 
 test "real_for_tests: a real Zig and its lib folder" {

@@ -4,25 +4,6 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    b.dependOnFileContents(b.path("src/zig-release.json"));
-    const release_path = b.root.join(b.allocator, "src/zig-release.json") catch @panic("OOM");
-    const release_bytes = release_path.root_dir.handle.readFileAlloc(
-        b.graph.io,
-        release_path.sub_path,
-        b.allocator,
-        .limited(64 * 1024),
-    ) catch |err| std.process.fatal("can't read src/zig-release.json: {t}", .{err});
-
-    const release = std.json.parseFromSliceLeaky(std.json.Value, b.allocator, release_bytes, .{}) catch |err|
-        std.process.fatal("src/zig-release.json is not valid JSON: {t}", .{err});
-
-    const zig_version = release.object.get("version").?.string;
-    const host_key = b.fmt("{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(target.result.os.tag) });
-    const entry = release.object.get(host_key) orelse
-        std.process.fatal("Zig {s} has no release for {s}", .{ zig_version, host_key });
-    const zig_tarball = entry.object.get("tarball").?.string;
-    const zig_shasum = entry.object.get("shasum").?.string;
-
     const description = b.createModule(.{
         .root_source_file = b.path("shared/description.zig"),
     });
@@ -35,13 +16,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-
-    const zig_release = b.addOptions();
-    zig_release.addOption([]const u8, "version", zig_version);
-    zig_release.addOption([]const u8, "tarball", zig_tarball);
-    zig_release.addOption([]const u8, "shasum", zig_shasum);
-
-    exe.root_module.addOptions("zig_release", zig_release);
 
     // The Zig running this build, for the tests that compile something: it always exists and is
     // the pinned version, unlike a zig on the PATH. Each machine gets its own paths. Untracked,
@@ -113,6 +87,26 @@ pub fn build(b: *std.Build) void {
         runtime_hash.addFileArg(file.path);
     }
     exe.root_module.addAnonymousImport("runtime_hash", .{ .root_source_file = runtime_hash_zig });
+
+    // The Zig versions weld can install; the default is the one it installs when a project doesn't
+    // choose. After changing them, run `zig build update-zig-releases` and commit the file.
+    const default_zig_version = "0.17.1";
+    const supported_zig_versions = [_][]const u8{"0.17.1"};
+
+    // Never part of a normal build: builds stay offline, and the hashes weld trusts only change in
+    // a commit, where they can be reviewed.
+    const update_zig_releases = b.addRunArtifact(b.addExecutable(.{
+        .name = "update_zig_releases",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/update_zig_releases.zig"),
+            .target = b.graph.host,
+        }),
+    }));
+    update_zig_releases.has_side_effects = true;
+    update_zig_releases.addArg(b.root.joinString(b.allocator, "src/zig-releases.zon") catch @panic("OOM"));
+    update_zig_releases.addArg(default_zig_version);
+    update_zig_releases.addArgs(&supported_zig_versions);
+    b.step("update-zig-releases", "Download Zig's release index and write src/zig-releases.zon").dependOn(&update_zig_releases.step);
 
     const run_step = b.step("run", "Run the app");
 
