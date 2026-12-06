@@ -4,6 +4,7 @@ const description = @import("description");
 const paths = @import("paths.zig");
 const build_script = @import("build_script.zig");
 const Home = @import("Home.zig");
+const Project = @import("Project.zig");
 
 const Context = context.Context;
 const Description = description.Description;
@@ -22,21 +23,19 @@ const Entry = struct {
 const ZigFlags = @import("zig_flags.zig").Flags;
 
 /// `home` holds the runtime the build script's entry points to.
-pub fn write(ctx: Context, home: Home, desc: Description, zig_flags: ZigFlags) !void {
-    const directory = try ctx.cwd.realPathFileAlloc(ctx.io, ".", ctx.arena);
+pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_flags: ZigFlags) !void {
     var entries: std.ArrayList(Entry) = .empty;
 
     // The build script comes first, so clangd also knows how to read build.c or build.cpp.
-    const language = try build_script.find(ctx);
     try entries.append(ctx.arena, .{
-        .directory = directory,
-        .file = switch (language) {
+        .directory = project.root,
+        .file = switch (project.language) {
             .c => "build.c",
             .@"c++" => "build.cpp",
         },
         .arguments = try std.mem.concat(ctx.arena, []const u8, &.{
-            try build_script.compileCommand(ctx, home, language),
-            switch (language) {
+            try build_script.compileCommand(ctx, home, project.language),
+            switch (project.language) {
                 .c => zig_flags.c_files,
                 .@"c++" => zig_flags.cpp_files,
             },
@@ -44,13 +43,13 @@ pub fn write(ctx: Context, home: Home, desc: Description, zig_flags: ZigFlags) !
     });
 
     for (desc.targets, 0..) |target, index| {
-        const sources = try paths.expand(ctx, target.sources);
+        const sources = try paths.expand(ctx, project.dir, target.sources);
         const linked_includes = try linkedIncludes(ctx.arena, desc, @intCast(index));
 
         for (sources.files) |file| {
             const arguments = try prepareArguments(ctx, target, linked_includes, sources.directories, zig_flags, file);
             const entry: Entry = .{
-                .directory = directory,
+                .directory = project.root,
                 .file = file,
                 .arguments = arguments,
             };
@@ -60,7 +59,7 @@ pub fn write(ctx: Context, home: Home, desc: Description, zig_flags: ZigFlags) !
     }
 
     const json = try std.json.Stringify.valueAlloc(ctx.arena, entries.items, .{ .whitespace = .indent_2 });
-    try ctx.cwd.writeFile(ctx.io, .{
+    try project.dir.writeFile(ctx.io, .{
         .sub_path = compile_commands_path,
         .data = json,
     });
@@ -305,14 +304,18 @@ test "write: one entry for every file of every target" {
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
+    // weld runs in another folder: everything must go through the project, not ctx.cwd.
+    var elsewhere = try tmp.dir.createDirPathOpen(testing.io, "elsewhere", .{});
+    defer elsewhere.close(testing.io);
+    var ctx = testContext(elsewhere, &output.writer);
     ctx.arena = arena.allocator();
     for ([_][]const u8{ "weld-out", "src", "net" }) |dir| try tmp.dir.createDirPath(testing.io, dir);
-    for ([_][]const u8{ "build.c", "src/main.cpp", "src/util.c", "net/http.c" }) |file| {
+    for ([_][]const u8{ "src/main.cpp", "src/util.c", "net/http.c" }) |file| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = "" });
     }
+    const project = Project.forTests(tmp.dir, .c);
 
-    try write(ctx, Home.for_tests, .{
+    try write(ctx, Home.for_tests, project, .{
         .version = description.current_version,
         .targets = &.{
             testTarget(&.{"src/"}, &.{"include/"}),
@@ -325,8 +328,7 @@ test "write: one entry for every file of every target" {
     const json = try tmp.dir.readFileAlloc(testing.io, "weld-out/compile_commands.json", ctx.arena, .unlimited);
     const entries = try std.json.parseFromSliceLeaky([]const Entry, ctx.arena, json, .{});
 
-    const root: []const u8 = try tmp.dir.realPathFileAlloc(testing.io, ".", ctx.arena);
-    try testing.expect(std.fs.path.isAbsolute(root));
+    const root = project.root;
 
     // File paths are in the system's own form: src/main.cpp, or src\main.cpp on Windows.
     const main_cpp = "src" ++ std.fs.path.sep_str ++ "main.cpp";
@@ -351,9 +353,8 @@ test "write: a build.cpp gets clang++ and C++23" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
 
-    try write(ctx, Home.for_tests, .{ .version = description.current_version, .targets = &.{}, .links = &.{} }, test_zig_flags);
+    try write(ctx, Home.for_tests, Project.forTests(tmp.dir, .@"c++"), .{ .version = description.current_version, .targets = &.{}, .links = &.{} }, test_zig_flags);
 
     const json = try tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
     const entries = try std.json.parseFromSliceLeaky([]const Entry, ctx.arena, json, .{});
@@ -376,9 +377,8 @@ test "write: a missing source is reported and no file is written" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
 
-    try testing.expectError(error.AlreadyReported, write(ctx, Home.for_tests, .{
+    try testing.expectError(error.AlreadyReported, write(ctx, Home.for_tests, Project.forTests(tmp.dir, .c), .{
         .version = description.current_version,
         .targets = &.{testTarget(&.{"src/"}, &.{})},
         .links = &.{},

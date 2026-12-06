@@ -91,16 +91,16 @@ const NewProject = struct {
 };
 
 /// Writes the new project and runs its build script once. Checks nothing: run has done that.
-fn create(ctx: Context, home: Home, zig: Zig, project: NewProject) !void {
+fn create(ctx: Context, home: Home, zig: Zig, new_project: NewProject) !void {
     // init runs the new build script with Zig. Before the first file, so a failed download leaves
     // nothing behind.
     _ = try tooling.ensureZigIsInstalled(ctx, zig);
 
-    switch (project.options.project_type) {
+    switch (new_project.options.project_type) {
         .library => {
             try createDir(ctx, "src");
 
-            const include_path = try std.fs.path.join(ctx.arena, &.{ "include", project.name });
+            const include_path = try std.fs.path.join(ctx.arena, &.{ "include", new_project.name });
             try createDir(ctx, include_path);
 
             var include_template: []const u8 = undefined;
@@ -108,7 +108,7 @@ fn create(ctx: Context, home: Home, zig: Zig, project: NewProject) !void {
             var src_file_extension: []const u8 = undefined;
             var include_file_extension: []const u8 = undefined;
 
-            switch (project.options.language) {
+            switch (new_project.options.language) {
                 .c => {
                     include_template = @embedFile("templates/lib.h");
                     src_template = @embedFile("templates/lib.c");
@@ -123,11 +123,11 @@ fn create(ctx: Context, home: Home, zig: Zig, project: NewProject) !void {
                 },
             }
 
-            const include_file_name = try std.mem.concat(ctx.arena, u8, &.{ project.name, include_file_extension });
-            const src_file_name = try std.mem.concat(ctx.arena, u8, &.{ project.name, src_file_extension });
+            const include_file_name = try std.mem.concat(ctx.arena, u8, &.{ new_project.name, include_file_extension });
+            const src_file_name = try std.mem.concat(ctx.arena, u8, &.{ new_project.name, src_file_extension });
 
-            const include_file_content = try fillTemplate(ctx.arena, include_template, project.name, project.ident.?);
-            const src_file_content = try fillTemplate(ctx.arena, src_template, project.name, project.ident.?);
+            const include_file_content = try fillTemplate(ctx.arena, include_template, new_project.name, new_project.ident.?);
+            const src_file_content = try fillTemplate(ctx.arena, src_template, new_project.name, new_project.ident.?);
 
             const include_file_path = try std.fs.path.join(ctx.arena, &.{ include_path, include_file_name });
             const src_file_path = try std.fs.path.join(ctx.arena, &.{ "src", src_file_name });
@@ -137,22 +137,26 @@ fn create(ctx: Context, home: Home, zig: Zig, project: NewProject) !void {
         },
         .executable => {
             try createDir(ctx, "src");
-            try writeMainFile(ctx, project.options.language);
+            try writeMainFile(ctx, new_project.options.language);
         },
     }
 
-    try writeBuildScript(ctx, project.options.language, project.options.project_type, project.name);
+    try writeBuildScript(ctx, new_project.options.language, new_project.options.project_type, new_project.name);
     try writeManifest(ctx);
 
-    // Runs the new build script once, so clangd works in the project right away.
     try writeClangd(ctx);
-    try writeClangFormat(ctx, project.options.language);
+    try writeClangFormat(ctx, new_project.options.language);
     try writeClangTidy(ctx);
-    const desc = try build_script.describe(ctx, home, zig);
-    try compile_commands.write(ctx, home, desc, try zig_flags.get(ctx, home, zig));
+
+    // Runs the new build script once, so clangd works in the project right away. find reads back
+    // the weld.zon and build script just written.
+    const project = try Project.find(ctx);
+    defer project.close(ctx.io);
+    const desc = try build_script.describe(ctx, home, zig, project);
+    try compile_commands.write(ctx, home, project, desc, try zig_flags.get(ctx, home, zig));
     try ctx.out.print("wrote weld-out/compile_commands.json\n", .{});
 
-    if (project.options.git) {
+    if (new_project.options.git) {
         try initGit(ctx);
     }
 }
@@ -237,7 +241,7 @@ fn initGit(ctx: Context) !void {
     } else {
         const result = try std.process.run(ctx.arena, ctx.io, .{
             .argv = &.{ "git", "init" },
-            .cwd = childCwd(ctx),
+            .cwd = childCwd(ctx.cwd),
         });
 
         if (!result.term.success()) {
@@ -255,7 +259,7 @@ fn initGit(ctx: Context) !void {
 fn isInsideGitRepo(ctx: Context) !bool {
     const result = try std.process.run(ctx.arena, ctx.io, .{
         .argv = &.{ "git", "rev-parse", "--is-inside-work-tree" },
-        .cwd = childCwd(ctx),
+        .cwd = childCwd(ctx.cwd),
     });
     return result.term.success();
 }

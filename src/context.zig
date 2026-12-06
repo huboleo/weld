@@ -49,12 +49,12 @@ pub fn existsIn(ctx: Context, dir: Io.Dir, path: []const u8) !bool {
     return true;
 }
 
-/// The working directory for child processes: the same as `ctx.cwd`.
+/// The working directory for child processes: `dir`.
 /// `Io.Dir.cwd()` isn't a real handle (on POSIX it's the special value
 /// AT_FDCWD), and passing it as `.dir` makes spawning panic with BADF, so it
 /// becomes `.inherit` instead.
-pub fn childCwd(ctx: Context) std.process.Child.Cwd {
-    return if (ctx.cwd.handle == Io.Dir.cwd().handle) .inherit else .{ .dir = ctx.cwd };
+pub fn childCwd(dir: Io.Dir) std.process.Child.Cwd {
+    return if (dir.handle == Io.Dir.cwd().handle) .inherit else .{ .dir = dir };
 }
 
 /// No environment variables at all, for tests that don't set any.

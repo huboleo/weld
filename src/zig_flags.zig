@@ -14,9 +14,9 @@ const Language = Project.Language;
 /// The machine weld runs on, in Zig's target syntax, e.g. "aarch64-macos-none".
 const host_target = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.abi);
 
-/// Where the dry run happens. It leaves an empty .o in its working directory, so it runs in a
-/// folder of its own, which is deleted afterwards.
-const probe_dir = "weld-out/zig-flags-probe";
+/// Where the dry run happens, inside weld's home, next to the cache. It leaves an empty .o in its
+/// working directory, so it runs in a folder of its own, which is deleted afterwards.
+const probe_name = "zig-flags-probe";
 
 /// clangd's flags, one set per language.
 pub const Flags = struct {
@@ -44,43 +44,54 @@ const Cache = struct {
 /// Returns clangd's flags for C and C++ files on the host, from `zig`. Zig is asked only when
 /// the cache in `home` is missing or was made for a different Zig or target.
 pub fn get(ctx: Context, home: Home, zig: Zig) !Flags {
-    if (try readCache(ctx, home)) |cache| {
-        if (std.mem.eql(u8, cache.zig_version, zig.release.version) and
-            std.mem.eql(u8, cache.lib_dir, zig.lib_dir) and
-            std.mem.eql(u8, cache.target, host_target))
-        {
-            return cache.flags;
-        }
-    }
+    if (try readCache(ctx, home, zig)) |flags| return flags;
+
+    // The probe folder and the cache are shared by every project, so only one weld at a time
+    // asks Zig and writes them.
+    const cache_path = try cachePath(ctx, home);
+    const lock = try context.lockInstall(ctx, cache_path, "Zig's flags for clangd");
+    defer lock.close(ctx.io);
+    // Another weld may have written the cache while this one waited for the lock.
+    if (try readCache(ctx, home, zig)) |flags| return flags;
 
     const flags: Flags = .{
-        .c_files = try dryRun(ctx, zig, .c),
-        .cpp_files = try dryRun(ctx, zig, .@"c++"),
+        .c_files = try dryRun(ctx, home, zig, .c),
+        .cpp_files = try dryRun(ctx, home, zig, .@"c++"),
     };
 
     const cache: Cache = .{ .zig_version = zig.release.version, .lib_dir = zig.lib_dir, .target = host_target, .flags = flags };
     const json = try std.json.Stringify.valueAlloc(ctx.arena, cache, .{ .whitespace = .indent_2 });
-    try ctx.cwd.createDirPath(ctx.io, home.dir);
-    try ctx.cwd.writeFile(ctx.io, .{ .sub_path = try cachePath(ctx, home), .data = json });
+    try ctx.cwd.writeFile(ctx.io, .{ .sub_path = cache_path, .data = json });
 
     return flags;
 }
 
-/// The cache, or null if there is none or it can't be read. Then the flags are simply asked again.
-fn readCache(ctx: Context, home: Home) !?Cache {
+/// The cached flags, or null if there are none, they can't be read, or they were made for a
+/// different Zig or target. Then the flags are simply asked again.
+fn readCache(ctx: Context, home: Home, zig: Zig) !?Flags {
     const bytes = ctx.cwd.readFileAlloc(ctx.io, try cachePath(ctx, home), ctx.arena, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
 
-    return std.json.parseFromSliceLeaky(Cache, ctx.arena, bytes, .{}) catch |err| switch (err) {
+    const cache = std.json.parseFromSliceLeaky(Cache, ctx.arena, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
+
+    if (std.mem.eql(u8, cache.zig_version, zig.release.version) and
+        std.mem.eql(u8, cache.lib_dir, zig.lib_dir) and
+        std.mem.eql(u8, cache.target, host_target))
+    {
+        return cache.flags;
+    }
+    return null;
 }
 
-/// Runs `zig`'s dry run for `language` and returns clangd's flags from it (see `parse`).
-fn dryRun(ctx: Context, zig: Zig, language: Language) ![]const []const u8 {
+/// Runs `zig`'s dry run for `language` in a folder inside `home`, and returns clangd's flags from
+/// it (see `parse`).
+fn dryRun(ctx: Context, home: Home, zig: Zig, language: Language) ![]const []const u8 {
+    const probe_dir = try std.fs.path.join(ctx.arena, &.{ home.dir, probe_name });
     try ctx.cwd.createDirPath(ctx.io, probe_dir);
     // Also when Zig fails. A folder that can't be deleted is only a leftover, not an error.
     defer ctx.cwd.deleteTree(ctx.io, probe_dir) catch {};
@@ -305,8 +316,9 @@ test "get: runs Zig and returns the target and Zig's own headers" {
         try testing.expectEqual(language == .@"c++", contains(flags, "-nostdinc++"));
     }
 
-    // The dry run's empty .o never reached the project, and its folder is gone.
+    // The dry run's empty .o never reached the folder weld runs in, and the probe folder is gone.
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "probe.o", .{}));
+    const probe_dir = try std.fs.path.join(ctx.arena, &.{ Home.for_tests.dir, probe_name });
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, probe_dir, .{}));
 }
 
@@ -359,9 +371,8 @@ test "get: a cache for a Zig installed elsewhere is replaced" {
     const flags = try get(ctx, Home.for_tests, Zig.real_for_tests);
 
     try testing.expect(std.mem.startsWith(u8, flags.c_files[0], "--target="));
-    const cache = (try readCache(ctx, Home.for_tests)).?;
-    try testing.expectEqualStrings(Zig.real_for_tests.lib_dir, cache.lib_dir);
-    try testing.expectEqualDeep(flags, cache.flags);
+    // The new cache is for this Zig: readCache accepts it.
+    try testing.expectEqualDeep(flags, (try readCache(ctx, Home.for_tests, Zig.real_for_tests)).?);
 }
 
 test "parse: an argument without its closing quote is an error" {

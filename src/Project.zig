@@ -71,6 +71,11 @@ pub fn close(project: Project, io: std.Io) void {
     project.dir.close(io);
 }
 
+/// A project in `dir` for tests that don't need find: weld's default Zig, and a made-up root.
+pub fn forTests(dir: std.Io.Dir, language: Language) Project {
+    return .{ .root = "project-root", .dir = dir, .zig_release = Zig.default_release, .language = language };
+}
+
 const Manifest = struct {
     zig: []const u8,
 };
