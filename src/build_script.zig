@@ -52,7 +52,7 @@ const description_path = "weld-out/description.json";
 /// Runs the project's build script, compiled by `zig` against the runtime in `home`, and returns
 /// what it declared.
 pub fn describe(ctx: Context, home: Home, zig: Zig) !Description {
-    const language = try findScript(ctx);
+    const language = try find(ctx);
     try writeRuntime(ctx, home);
     try compileRunner(ctx, home, zig, language);
     try runRunner(ctx);
@@ -168,7 +168,7 @@ fn readDescription(ctx: Context) !Description {
 }
 
 /// Returns the language of the project's build script, or an error if build scripts exist in both languages or none
-pub fn findScript(ctx: Context) !Language {
+pub fn find(ctx: Context) !Language {
     const has_c = try context.fileExists(ctx, "build.c");
     const has_cpp = try context.fileExists(ctx, "build.cpp");
 
@@ -236,7 +236,7 @@ test "writeRuntime: an existing runtime folder is left as it is" {
     try testing.expect(!try context.fileExists(ctx, try runtimePath(ctx, Home.for_tests, runtime_bridge_sub_path)));
 }
 
-test "findScript: build.c gives c" {
+test "find: build.c gives c" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -245,10 +245,10 @@ test "findScript: build.c gives c" {
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
 
-    try testing.expectEqual(Language.c, try findScript(ctx));
+    try testing.expectEqual(Language.c, try find(ctx));
 }
 
-test "findScript: build.cpp gives c++" {
+test "find: build.cpp gives c++" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -257,10 +257,10 @@ test "findScript: build.cpp gives c++" {
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
 
-    try testing.expectEqual(Language.@"c++", try findScript(ctx));
+    try testing.expectEqual(Language.@"c++", try find(ctx));
 }
 
-test "findScript: both scripts is an error" {
+test "find: both scripts is an error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -270,18 +270,18 @@ test "findScript: both scripts is an error" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
 
-    try testing.expectError(error.AlreadyReported, findScript(ctx));
+    try testing.expectError(error.AlreadyReported, find(ctx));
     try testing.expectEqualStrings("both build.c and build.cpp exist, a project can only have one\n", output.written());
 }
 
-test "findScript: no script is an error" {
+test "find: no script is an error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
     defer output.deinit();
     const ctx = testContext(tmp.dir, &output.writer);
 
-    try testing.expectError(error.AlreadyReported, findScript(ctx));
+    try testing.expectError(error.AlreadyReported, find(ctx));
     try testing.expectEqualStrings("no build.c or build.cpp found\n", output.written());
 }
 

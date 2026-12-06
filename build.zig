@@ -75,7 +75,7 @@ pub fn build(b: *std.Build) void {
         }),
     }));
     const runtime_hash_zig = runtime_hash.addOutputFileArg("runtime_hash.zig");
-    // The same sub-paths as runtime_files in src/script.zig: the layout is part of the hash.
+    // The same sub-paths as runtime_files in src/build_script.zig: the layout is part of the hash.
     const runtime_files = [_]struct { sub_path: []const u8, path: std.Build.LazyPath }{
         .{ .sub_path = "include/weld/build.h", .path = b.path("include/weld/build.h") },
         .{ .sub_path = "include/weld/build.hpp", .path = b.path("include/weld/build.hpp") },

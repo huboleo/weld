@@ -37,7 +37,7 @@ pub fn main(init: std.process.Init) !u8 {
 test {
     _ = @import("context.zig");
     _ = @import("init.zig");
-    _ = @import("script.zig");
+    _ = @import("build_script.zig");
     _ = @import("paths.zig");
     _ = @import("compile_commands.zig");
     _ = @import("zig_flags.zig");

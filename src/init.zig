@@ -1,7 +1,7 @@
 const std = @import("std");
 const description = @import("description");
 const context = @import("context.zig");
-const script = @import("script.zig");
+const build_script = @import("build_script.zig");
 const compile_commands = @import("compile_commands.zig");
 const zig_flags = @import("zig_flags.zig");
 const tooling = @import("tooling.zig");
@@ -147,7 +147,7 @@ fn create(ctx: Context, home: Home, zig: Zig, project: NewProject) !void {
     try writeClangd(ctx);
     try writeClangFormat(ctx, project.options.language);
     try writeClangTidy(ctx);
-    const desc = try script.describe(ctx, home, zig);
+    const desc = try build_script.describe(ctx, home, zig);
     try compile_commands.write(ctx, home, desc, try zig_flags.get(ctx, home, zig));
     try ctx.out.print("wrote weld-out/compile_commands.json\n", .{});
 

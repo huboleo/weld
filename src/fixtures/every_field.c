@@ -1,5 +1,5 @@
 // Calls every weld_* function with every field filled, for the end-to-end test of the C boundary
-// in script.zig. Every value is different and none is a default, so a field that is dropped or
+// in build_script.zig. Every value is different and none is a default, so a field that is dropped or
 // swapped on its way to the description makes the test fail. every_field.cpp declares the same
 // targets through the C++ wrapper.
 #include <weld/build.h>

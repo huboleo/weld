@@ -2,7 +2,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const description = @import("description");
 const paths = @import("paths.zig");
-const script = @import("script.zig");
+const build_script = @import("build_script.zig");
 const Home = @import("Home.zig");
 
 const Context = context.Context;
@@ -27,7 +27,7 @@ pub fn write(ctx: Context, home: Home, desc: Description, zig_flags: ZigFlags) !
     var entries: std.ArrayList(Entry) = .empty;
 
     // The build script comes first, so clangd also knows how to read build.c or build.cpp.
-    const language = try script.findScript(ctx);
+    const language = try build_script.find(ctx);
     try entries.append(ctx.arena, .{
         .directory = directory,
         .file = switch (language) {
@@ -35,7 +35,7 @@ pub fn write(ctx: Context, home: Home, desc: Description, zig_flags: ZigFlags) !
             .@"c++" => "build.cpp",
         },
         .arguments = try std.mem.concat(ctx.arena, []const u8, &.{
-            try script.compileCommand(ctx, home, language),
+            try build_script.compileCommand(ctx, home, language),
             switch (language) {
                 .c => zig_flags.c_files,
                 .@"c++" => zig_flags.cpp_files,
@@ -295,7 +295,7 @@ test "prepareArguments: every source directory gets its own -iquote, after the i
     );
 }
 
-/// The runtime's include folder in Home.for_tests, as script.compileCommand gives it.
+/// The runtime's include folder in Home.for_tests, as build_script.compileCommand gives it.
 const test_runtime_include = Home.for_tests.runtime_dir ++ std.fs.path.sep_str ++ "include";
 
 test "write: one entry for every file of every target" {
