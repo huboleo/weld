@@ -16,9 +16,6 @@ pub const Context = struct {
     err: *Io.Writer,
 };
 
-/// The language of a project, and so of its build script (`build.c` or `build.cpp`).
-pub const Language = enum { c, @"c++" };
-
 /// Whether `path` exists relative to `ctx.cwd`. Errors other than "not found"
 /// (e.g. no permission) are returned, not treated as "doesn't exist".
 pub fn fileExists(ctx: Context, path: []const u8) !bool {

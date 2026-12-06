@@ -46,6 +46,16 @@ const platform = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag);
 /// The release weld installs when a project doesn't choose one.
 pub const default_release: Release = findRelease(releases_file.default).?;
 
+/// The versions weld supports, for messages: "0.17.1" or "0.16.0, 0.17.1".
+pub const supported_versions: []const u8 = blk: {
+    var list: []const u8 = "";
+    for (releases_file.releases, 0..) |release, i| {
+        if (i > 0) list = list ++ ", ";
+        list = list ++ release.version;
+    }
+    break :blk list;
+};
+
 /// The release of `version` for this platform, or null when weld doesn't support it.
 pub fn findRelease(version: []const u8) ?Release {
     for (releases_file.releases) |release| {

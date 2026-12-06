@@ -7,8 +7,9 @@ const zig_flags = @import("zig_flags.zig");
 const tooling = @import("tooling.zig");
 const Home = @import("Home.zig");
 const Zig = @import("Zig.zig");
+const Project = @import("Project.zig");
 const Context = context.Context;
-const Language = context.Language;
+const Language = Project.Language;
 const fileExists = context.fileExists;
 const childCwd = context.childCwd;
 

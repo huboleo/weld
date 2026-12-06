@@ -6,9 +6,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const context = @import("context.zig");
 const Context = context.Context;
-const Language = context.Language;
 const Home = @import("Home.zig");
 const Zig = @import("Zig.zig");
+const Project = @import("Project.zig");
+const Language = Project.Language;
 
 /// The machine weld runs on, in Zig's target syntax, e.g. "aarch64-macos-none".
 const host_target = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.abi);

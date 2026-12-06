@@ -3,10 +3,11 @@ const context = @import("context.zig");
 const builtin = @import("builtin");
 const description = @import("description");
 const Context = context.Context;
-const Language = context.Language;
 const Description = description.Description;
 const Home = @import("Home.zig");
 const Zig = @import("Zig.zig");
+const Project = @import("Project.zig");
+const Language = Project.Language;
 
 const runtime_lib = @embedFile("libweld_runtime.a");
 const build_h = @embedFile("weld/build.h");
