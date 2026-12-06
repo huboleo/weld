@@ -141,6 +141,7 @@ fn create(ctx: Context, home: Home, zig: Zig, project: NewProject) !void {
     }
 
     try writeBuildScript(ctx, project.options.language, project.options.project_type, project.name);
+    try writeManifest(ctx);
 
     // Runs the new build script once, so clangd works in the project right away.
     try writeClangd(ctx);
@@ -282,6 +283,20 @@ fn writeGitignore(ctx: Context) !void {
     if (!created) {
         try ctx.out.print("make sure .gitignore contains /weld-out/\n", .{});
     }
+}
+
+/// What `init` writes to weld.zon: weld's default Zig.
+const manifest =
+    \\.{
+    \\    .zig = "
+++ Zig.default_release.version ++
+    \\",
+    \\}
+    \\
+;
+
+fn writeManifest(ctx: Context) !void {
+    _ = try writeNewFile(ctx, "weld.zon", manifest);
 }
 
 fn resolveProjectName(ctx: Context) ![]const u8 {
@@ -497,6 +512,31 @@ test "writeGitignore: ignores weld-out" {
     try testing.expectEqualStrings("/weld-out/\n", content);
 }
 
+test "writeManifest: writes weld.zon with weld's default Zig" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ctx = testContext(tmp.dir, &output.writer);
+
+    try writeManifest(ctx);
+
+    const content = try tmp.dir.readFileAlloc(testing.io, "weld.zon", arena.allocator(), .limited(4096));
+    try testing.expectEqualStrings(manifest, content);
+
+    // It's valid ZON, and its version is weld's default.
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const parsed = try std.zon.parse.fromSlice(struct { zig: []const u8 }, .{
+        .gpa = testing.allocator,
+        .arena = arena.allocator(),
+        .source = manifest,
+        .diagnostics = &diagnostics,
+    });
+    try testing.expectEqualStrings(Zig.default_release.version, parsed.zig);
+}
+
 test "transformNameIntoIdentifier: replaces characters that are not allowed in C" {
     const cases = [_][2][]const u8{
         .{ "mylib", "mylib" },
@@ -622,6 +662,7 @@ test "create: a C library project gets a filled header and source" {
     try testing.expect(std.mem.indexOf(u8, source, "#include <my-lib/my-lib.h>") != null);
 
     try project_dir.access(testing.io, "build.c", .{});
+    try project_dir.access(testing.io, "weld.zon", .{});
 
     const clangd = try project_dir.readFileAlloc(testing.io, ".clangd", testing.allocator, .limited(4096));
     defer testing.allocator.free(clangd);
