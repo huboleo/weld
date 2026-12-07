@@ -46,17 +46,17 @@ fn isReadOnly(permissions: std.Io.File.Permissions) bool {
     return if (builtin.os.tag == .windows) permissions.toAttributes().READONLY else permissions.readOnly();
 }
 
-// The project's own files, relative to its root.
-const runner_path = "weld-out/build-runner" ++ builtin.target.exeFileExt();
-const description_path = "weld-out/description.json";
+// The project's own files, in its out_dir.
+const runner_name = "build-runner" ++ builtin.target.exeFileExt();
+const description_name = "description.json";
 
 /// Runs the project's build script, compiled by `zig` against the runtime in `home`, and returns
 /// what it declared.
 pub fn describe(ctx: Context, home: Home, zig: Zig, project: Project) !Description {
     try writeRuntime(ctx, home);
     try compileRunner(ctx, home, zig, project);
-    try runRunner(ctx, project.dir);
-    return readDescription(ctx, project.dir);
+    try runRunner(ctx, project);
+    return readDescription(ctx, project);
 }
 
 /// Writes the embedded runtime into weld's home, read-only, where every project's build script
@@ -99,8 +99,9 @@ fn runtimePath(ctx: Context, home: Home, sub_path: []const u8) ![]const u8 {
 /// Compiler errors are shown to the user unchanged.
 fn compileRunner(ctx: Context, home: Home, zig: Zig, project: Project) !void {
     // The compiler doesn't create the runner's folder itself.
-    try project.dir.createDirPath(ctx.io, comptime std.fs.path.dirname(runner_path).?);
+    try project.dir.createDirPath(ctx.io, project.out_dir);
 
+    const runner_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, runner_name });
     const include_dir = try runtimePath(ctx, home, runtime_include_sub_path);
     const lib_path = try runtimePath(ctx, home, runtime_lib_sub_path);
     const argv: []const []const u8 = switch (project.language) {
@@ -132,12 +133,14 @@ pub fn compileCommand(ctx: Context, home: Home, language: Language) ![]const []c
     });
 }
 
-/// Runs the build runner in `dir`, the project's root, which writes the description to
-/// description_path. The script's own output goes straight to the user's terminal.
-fn runRunner(ctx: Context, dir: std.Io.Dir) !void {
+/// Runs the build runner in the project's root, which writes the description into out_dir.
+/// The script's own output goes straight to the user's terminal.
+fn runRunner(ctx: Context, project: Project) !void {
+    const runner_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, runner_name });
+    const description_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, description_name });
     var child = try std.process.spawn(ctx.io, .{
         .argv = &.{ runner_path, "--out", description_path },
-        .cwd = context.childCwd(dir),
+        .cwd = context.childCwd(project.dir),
     });
 
     const term = try child.wait(ctx.io);
@@ -156,8 +159,9 @@ fn runRunner(ctx: Context, dir: std.Io.Dir) !void {
 }
 
 /// Reads back the description the build runner wrote, and checks that it uses the current version.
-fn readDescription(ctx: Context, dir: std.Io.Dir) !Description {
-    const bytes = try dir.readFileAlloc(ctx.io, description_path, ctx.arena, .unlimited);
+fn readDescription(ctx: Context, project: Project) !Description {
+    const description_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, description_name });
+    const bytes = try project.dir.readFileAlloc(ctx.io, description_path, ctx.arena, .unlimited);
     const desc = try std.json.parseFromSliceLeaky(Description, ctx.arena, bytes, .{});
     if (desc.version != description.current_version) {
         try ctx.err.print("{s} has version {d}, expected {d}\n", .{ description_path, desc.version, description.current_version });
@@ -171,6 +175,9 @@ fn readDescription(ctx: Context, dir: std.Io.Dir) !Description {
 
 const testing = std.testing;
 const testContext = context.testContext;
+// Where Project.forTests puts the runner and the description, relative to its dir.
+const test_runner_path = "weld-out/" ++ runner_name;
+const test_description_path = "weld-out/" ++ description_name;
 // The tests that compile a build script use Zig.real_for_tests.
 
 test "writeRuntime: writes every file into weld's home, read-only" {
@@ -231,7 +238,7 @@ test "compileRunner: links a build script with the runtime" {
 
     try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c));
 
-    try testing.expect(try context.fileExists(ctx, runner_path));
+    try testing.expect(try context.fileExists(ctx, test_runner_path));
 }
 
 test "compileRunner: a script that doesn't compile shows the compiler's errors" {
@@ -272,7 +279,7 @@ test "compileRunner: compiles build.cpp as C++23" {
 
     try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++"));
 
-    try testing.expect(try context.fileExists(ctx, runner_path));
+    try testing.expect(try context.fileExists(ctx, test_runner_path));
 }
 
 test "compileRunner: a C++ script that doesn't compile shows the compiler's errors" {
@@ -309,9 +316,9 @@ test "runRunner: a working script writes the description" {
     ctx.arena = arena.allocator();
     try prepareRunner(ctx, @embedFile("templates/build_exe.c"));
 
-    try runRunner(ctx, tmp.dir);
+    try runRunner(ctx, Project.forTests(tmp.dir, .c));
 
-    const json = try tmp.dir.readFileAlloc(testing.io, description_path, arena.allocator(), .unlimited);
+    const json = try tmp.dir.readFileAlloc(testing.io, test_description_path, arena.allocator(), .unlimited);
     try testing.expect(std.mem.indexOf(u8, json, "\"kind\":\"executable\"") != null);
 }
 
@@ -330,7 +337,7 @@ test "runRunner: a script that fails is reported" {
         \\void build(weld_build* b) { weld_add_executable(b, 0); }
     );
 
-    try testing.expectError(error.AlreadyReported, runRunner(ctx, tmp.dir));
+    try testing.expectError(error.AlreadyReported, runRunner(ctx, Project.forTests(tmp.dir, .c)));
 }
 
 test "runRunner: a script that crashes is reported" {
@@ -348,7 +355,7 @@ test "runRunner: a script that crashes is reported" {
         \\void build(weld_build* b) { (void)b; *(volatile int*)0 = 1; }
     );
 
-    try testing.expectError(error.AlreadyReported, runRunner(ctx, tmp.dir));
+    try testing.expectError(error.AlreadyReported, runRunner(ctx, Project.forTests(tmp.dir, .c)));
     try testing.expect(std.mem.indexOf(u8, output.written(), "build script crashed") != null);
 }
 
@@ -366,7 +373,7 @@ fn expectScriptError(script: []const u8, message: []const u8) !void {
     try prepareRunner(ctx, script);
 
     const result = try std.process.run(ctx.arena, ctx.io, .{
-        .argv = &.{ runner_path, "--out", description_path },
+        .argv = &.{ test_runner_path, "--out", test_description_path },
         .cwd = context.childCwd(ctx.cwd),
     });
 
@@ -498,9 +505,9 @@ test "runtime: linking the same library twice records it once" {
         \\    weld_executable_link(app, math);
         \\}
     );
-    try runRunner(ctx, tmp.dir);
+    try runRunner(ctx, Project.forTests(tmp.dir, .c));
 
-    const desc = try readDescription(ctx, tmp.dir);
+    const desc = try readDescription(ctx, Project.forTests(tmp.dir, .c));
     try testing.expectEqualDeep(@as([]const description.Link, &.{.{ .from = 1, .to = 0 }}), desc.links);
 }
 
@@ -514,9 +521,9 @@ test "readDescription: reads back what the build runner wrote" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try prepareRunner(ctx, @embedFile("templates/build_lib.c"));
-    try runRunner(ctx, tmp.dir);
+    try runRunner(ctx, Project.forTests(tmp.dir, .c));
 
-    const desc = try readDescription(ctx, tmp.dir);
+    const desc = try readDescription(ctx, Project.forTests(tmp.dir, .c));
 
     try testing.expectEqual(1, desc.targets.len);
     const target = desc.targets[0];
@@ -540,10 +547,13 @@ test "readDescription: a different version is reported" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = description_path, .data = "{\"version\":0,\"targets\":[],\"links\":[]}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = "{\"version\":0,\"targets\":[],\"links\":[]}" });
 
-    try testing.expectError(error.AlreadyReported, readDescription(ctx, tmp.dir));
-    try testing.expectEqualStrings("weld-out/description.json has version 0, expected 1\n", output.written());
+    try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(tmp.dir, .c)));
+    // The path comes from std.fs.path.join, so it has "\" on Windows.
+    const path = try std.fs.path.join(ctx.arena, &.{ "weld-out", description_name });
+    const expected = try std.fmt.allocPrint(ctx.arena, "{s} has version 0, expected 1\n", .{path});
+    try testing.expectEqualStrings(expected, output.written());
 }
 
 test "readDescription: a missing version doesn't parse" {
@@ -556,9 +566,9 @@ test "readDescription: a missing version doesn't parse" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = description_path, .data = "{\"targets\":[]}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = "{\"targets\":[]}" });
 
-    try testing.expectError(error.MissingField, readDescription(ctx, tmp.dir));
+    try testing.expectError(error.MissingField, readDescription(ctx, Project.forTests(tmp.dir, .c)));
 }
 
 test "describe: runs the build script and returns its targets" {
@@ -729,6 +739,6 @@ test "describe: from a subfolder, everything happens in the project's root" {
     const desc = try describe(ctx, home, Zig.real_for_tests, project);
 
     try testing.expectEqual(1, desc.targets.len);
-    try tmp.dir.access(testing.io, description_path, .{});
+    try tmp.dir.access(testing.io, test_description_path, .{});
     try testing.expect(!try context.fileExists(ctx, "weld-out"));
 }

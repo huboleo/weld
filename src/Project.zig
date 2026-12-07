@@ -10,6 +10,9 @@ const Project = @This();
 root: []const u8,
 /// The root, opened. Project files ("build.c", "weld-out/...") are read and written through it.
 dir: std.Io.Dir,
+/// Where the project's build runner, description and other outputs go: <root>/weld-out/.
+/// A dependency's will be inside the main project's weld-out/.
+out_dir: []const u8,
 /// The Zig from weld.zon.
 zig_release: Zig.Release,
 /// The language of a project, and so of its build script (`build.c` or `build.cpp`).
@@ -61,6 +64,7 @@ pub fn find(ctx: Context) !Project {
         return .{
             .root = root,
             .dir = dir,
+            .out_dir = try std.fs.path.join(ctx.arena, &.{ root, "weld-out" }),
             .zig_release = try readManifest(ctx, dir),
             .language = if (has_c) .c else .@"c++",
         };
@@ -71,9 +75,10 @@ pub fn close(project: Project, io: std.Io) void {
     project.dir.close(io);
 }
 
-/// A project in `dir` for tests that don't need find: weld's default Zig, and a made-up root.
+/// A project in `dir` for tests that don't need find: weld's default Zig, a made-up root, and
+/// outputs in weld-out/ inside `dir`.
 pub fn forTests(dir: std.Io.Dir, language: Language) Project {
-    return .{ .root = "project-root", .dir = dir, .zig_release = Zig.default_release, .language = language };
+    return .{ .root = "project-root", .dir = dir, .out_dir = "weld-out", .zig_release = Zig.default_release, .language = language };
 }
 
 const Manifest = struct {
@@ -124,6 +129,7 @@ test "find: weld.zon and build.c in the current folder" {
     defer project.close(testing.io);
 
     try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator()), project.root);
+    try testing.expectEqualStrings(try std.fs.path.join(arena.allocator(), &.{ project.root, "weld-out" }), project.out_dir);
     try testing.expectEqual(Language.c, project.language);
     try testing.expectEqualStrings(Zig.default_release.version, project.zig_release.version);
 }
