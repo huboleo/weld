@@ -136,3 +136,15 @@ class Build {
 };
 
 } // namespace weld
+
+// The user's build function, defined in build.cpp.
+void build(weld::Build& b);
+
+// The C entry point the runtime calls. inline: one copy even if several .cpp files include this;
+// used: emitted even though nothing in build.cpp calls it.
+extern "C" {
+[[gnu::used]] inline void build(weld_build* raw) {
+    weld::Build b(raw);
+    build(b);
+}
+}

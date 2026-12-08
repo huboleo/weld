@@ -62,7 +62,6 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addAnonymousImport("libweld_runtime.a", .{ .root_source_file = runtime.getEmittedBin() });
     exe.root_module.addAnonymousImport("weld/build.h", .{ .root_source_file = b.path("include/weld/build.h") });
     exe.root_module.addAnonymousImport("weld/build.hpp", .{ .root_source_file = b.path("include/weld/build.hpp") });
-    exe.root_module.addAnonymousImport("bridge.cpp", .{ .root_source_file = b.path("runtime/bridge.cpp") });
 
     // The runtime's hash names its folder in weld's home (<home>/runtime/<hash>/). A step, not
     // addOption: the library only exists once it's compiled, after build.zig has run. Built for
@@ -79,7 +78,6 @@ pub fn build(b: *std.Build) void {
     const runtime_files = [_]struct { sub_path: []const u8, path: std.Build.LazyPath }{
         .{ .sub_path = "include/weld/build.h", .path = b.path("include/weld/build.h") },
         .{ .sub_path = "include/weld/build.hpp", .path = b.path("include/weld/build.hpp") },
-        .{ .sub_path = "bridge.cpp", .path = b.path("runtime/bridge.cpp") },
         .{ .sub_path = "lib/libweld_runtime.a", .path = runtime.getEmittedBin() },
     };
     for (runtime_files) |file| {

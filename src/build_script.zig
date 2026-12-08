@@ -12,13 +12,11 @@ const Language = Project.Language;
 const runtime_lib = @embedFile("libweld_runtime.a");
 const build_h = @embedFile("weld/build.h");
 const build_hpp = @embedFile("weld/build.hpp");
-const bridge = @embedFile("bridge.cpp");
 
 // The runtime's files, relative to home.runtime_dir (see writeRuntime).
 // The include folder is passed as -isystem, not -I: the headers are weld's, so like a system
 // header they get no warnings or clang-tidy hints in the user's project.
 const runtime_include_sub_path = "include";
-const runtime_bridge_sub_path = "bridge.cpp";
 const runtime_lib_sub_path = "lib/libweld_runtime.a";
 
 /// Every file of the runtime with its contents, so writeRuntime writes them in one loop. The
@@ -27,7 +25,6 @@ const runtime_files = [_]struct { sub_path: []const u8, data: []const u8 }{
     // include/weld/, so <weld/build.h> resolves.
     .{ .sub_path = runtime_include_sub_path ++ "/weld/build.h", .data = build_h },
     .{ .sub_path = runtime_include_sub_path ++ "/weld/build.hpp", .data = build_hpp },
-    .{ .sub_path = runtime_bridge_sub_path, .data = bridge },
     .{ .sub_path = runtime_lib_sub_path, .data = runtime_lib },
 };
 
@@ -36,7 +33,7 @@ const runtime_files = [_]struct { sub_path: []const u8, data: []const u8 }{
 const read_only: std.Io.File.Permissions = if (builtin.os.tag == .windows)
     // std's setReadOnly doesn't compile for Windows in Zig 0.17.1 (it uses a constant that no
     // longer exists), so the attribute is set directly.
-    @enumFromInt(@as(std.os.windows.DWORD, @bitCast(std.os.windows.FILE.ATTRIBUTE{ .READONLY = true })))
+    @fromBackingInt(@intCast(@as(std.os.windows.DWORD, @bitCast(std.os.windows.FILE.ATTRIBUTE{ .READONLY = true }))))
 else
     std.Io.File.Permissions.default_file.setReadOnly(true);
 
@@ -49,6 +46,16 @@ fn isReadOnly(permissions: std.Io.File.Permissions) bool {
 // The project's own files, in its out_dir.
 const runner_name = "build-runner" ++ builtin.target.exeFileExt();
 const description_name = "description.json";
+// The headers the build script included, written by the compiler (-MMD) for the next run's
+// fingerprint. System and -isystem headers are left out: the Zig version and runtime hash cover them.
+const depfile_name = "build-runner.d";
+
+// What differs between a C and a C++ build script. init needs every language, so a new one
+// can't be forgotten.
+const script_names = std.EnumArray(Language, []const u8).init(.{ .c = "build.c", .@"c++" = "build.cpp" });
+const script_stds = std.EnumArray(Language, []const u8).init(.{ .c = "-std=gnu17", .@"c++" = "-std=c++23" });
+const zig_drivers = std.EnumArray(Language, []const u8).init(.{ .c = "cc", .@"c++" = "c++" });
+const clang_drivers = std.EnumArray(Language, []const u8).init(.{ .c = "clang", .@"c++" = "clang++" });
 
 /// Runs the project's build script, compiled by `zig` against the runtime in `home`, and returns
 /// what it declared.
@@ -102,12 +109,11 @@ fn compileRunner(ctx: Context, home: Home, zig: Zig, project: Project) !void {
     try project.dir.createDirPath(ctx.io, project.out_dir);
 
     const runner_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, runner_name });
+    const depfile_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, depfile_name });
     const include_dir = try runtimePath(ctx, home, runtime_include_sub_path);
     const lib_path = try runtimePath(ctx, home, runtime_lib_sub_path);
-    const argv: []const []const u8 = switch (project.language) {
-        .c => &.{ zig.exe, "cc", "-std=gnu17", "-isystem", include_dir, "build.c", lib_path, "-o", runner_path },
-        .@"c++" => &.{ zig.exe, "c++", "-std=c++23", "-isystem", include_dir, "build.cpp", try runtimePath(ctx, home, runtime_bridge_sub_path), lib_path, "-o", runner_path },
-    };
+    const lang = project.language;
+    const argv: []const []const u8 = &.{ zig.exe, zig_drivers.get(lang), script_stds.get(lang), "-isystem", include_dir, script_names.get(lang), lib_path, "-o", runner_path, "-MMD", "-MF", depfile_path };
 
     const result = try std.process.run(ctx.arena, ctx.io, .{
         .argv = argv,
@@ -127,10 +133,7 @@ pub fn compileCommand(ctx: Context, home: Home, language: Language) ![]const []c
     const include_dir = try runtimePath(ctx, home, runtime_include_sub_path);
     // The list holds a runtime value, so it lives on this function's stack: it's copied into the
     // arena before it's returned.
-    return ctx.arena.dupe([]const u8, switch (language) {
-        .c => &.{ "clang", "-std=gnu17", "-isystem", include_dir, "-c", "build.c" },
-        .@"c++" => &.{ "clang++", "-std=c++23", "-isystem", include_dir, "-c", "build.cpp" },
-    });
+    return ctx.arena.dupe([]const u8, &.{ clang_drivers.get(language), script_stds.get(language), "-isystem", include_dir, "-c", script_names.get(language) });
 }
 
 /// Runs the build runner in the project's root, which writes the description into out_dir.
@@ -175,9 +178,10 @@ fn readDescription(ctx: Context, project: Project) !Description {
 
 const testing = std.testing;
 const testContext = context.testContext;
-// Where Project.forTests puts the runner and the description, relative to its dir.
+// Where Project.forTests puts the project's files, relative to its dir.
 const test_runner_path = "weld-out/" ++ runner_name;
 const test_description_path = "weld-out/" ++ description_name;
+const test_depfile_path = "weld-out/" ++ depfile_name;
 // The tests that compile a build script use Zig.real_for_tests.
 
 test "writeRuntime: writes every file into weld's home, read-only" {
@@ -218,7 +222,7 @@ test "writeRuntime: an existing runtime folder is left as it is" {
     try writeRuntime(ctx, Home.for_tests);
 
     try tmp.dir.access(testing.io, try runtimePath(ctx, Home.for_tests, "marker"), .{});
-    try testing.expect(!try context.fileExists(ctx, try runtimePath(ctx, Home.for_tests, runtime_bridge_sub_path)));
+    try testing.expect(!try context.fileExists(ctx, try runtimePath(ctx, Home.for_tests, runtime_lib_sub_path)));
 }
 
 test "compileRunner: links a build script with the runtime" {
@@ -239,6 +243,62 @@ test "compileRunner: links a build script with the runtime" {
     try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c));
 
     try testing.expect(try context.fileExists(ctx, test_runner_path));
+}
+
+test "compileRunner: the depfile lists the project's headers, not weld's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try tmp.dir.createDirPath(testing.io, "shared");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shared/names.h", .data = "#define APP \"app\"\n" });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "build.c",
+        .data =
+        \\#include <weld/build.h>
+        \\#include "shared/names.h"
+        \\void build(weld_build* b) { (void)b; }
+        ,
+    });
+    try writeRuntime(ctx, Home.for_tests);
+
+    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c));
+
+    const depfile = try tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
+    try testing.expect(std.mem.indexOf(u8, depfile, "shared/names.h") != null);
+    try testing.expect(std.mem.indexOf(u8, depfile, "build.h") == null);
+}
+
+test "compileRunner: a C++ depfile lists build.cpp's headers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try tmp.dir.createDirPath(testing.io, "shared");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shared/names.hpp", .data = "#define APP \"app\"\n" });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "build.cpp",
+        .data =
+        \\#include <weld/build.hpp>
+        \\#include "shared/names.hpp"
+        \\void build(weld::Build&) {}
+        ,
+    });
+    try writeRuntime(ctx, Home.for_tests);
+
+    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++"));
+
+    // Two sources in one command would race for the one depfile, so build.cpp must be the only one.
+    const depfile = try tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
+    try testing.expect(std.mem.indexOf(u8, depfile, "shared/names.hpp") != null);
 }
 
 test "compileRunner: a script that doesn't compile shows the compiler's errors" {
@@ -693,11 +753,7 @@ fn expectEveryField(language: Language, script: []const u8) !void {
     defer output.deinit();
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
-    const script_name = switch (language) {
-        .c => "build.c",
-        .@"c++" => "build.cpp",
-    };
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = script_name, .data = script });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = script_names.get(language), .data = script });
 
     const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, language));
 

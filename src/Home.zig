@@ -12,7 +12,7 @@ const Home = @This();
 
 /// The home folder, absolute and with symlinks resolved.
 dir: []const u8,
-/// The runtime build scripts are compiled with (headers, bridge, library), shared by all projects:
+/// The runtime build scripts are compiled with (headers and library), shared by all projects:
 /// runtime/<hash> inside dir, so each weld finds its own runtime.
 runtime_dir: []const u8,
 
