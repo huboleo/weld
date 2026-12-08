@@ -58,7 +58,7 @@ pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_
         }
     }
 
-    const json = try std.json.Stringify.valueAlloc(ctx.arena, entries.items, .{ .whitespace = .indent_2 });
+    const json = try std.json.Stringify.valueAlloc(ctx.arena, entries.items, .{ .whitespace = .minified });
     try project.dir.writeFile(ctx.io, .{
         .sub_path = compile_commands_path,
         .data = json,

@@ -678,11 +678,12 @@ test "create: a C library project gets a filled header and source" {
     try testing.expectEqualStrings(@embedFile("templates/clang-tidy"), clang_tidy);
 
     // The new build script was run: the script and the library's source both have an entry.
-    const commands = try project_dir.readFileAlloc(testing.io, "weld-out/compile_commands.json", testing.allocator, .unlimited);
-    defer testing.allocator.free(commands);
-    try testing.expect(std.mem.indexOf(u8, commands, "\"file\": \"build.c\"") != null);
-    const my_lib_c = "src" ++ std.fs.path.sep_str ++ "my-lib.c";
-    try testing.expect(std.mem.indexOf(u8, commands, "\"file\": \"" ++ my_lib_c ++ "\"") != null);
+    const commands = try project_dir.readFileAlloc(testing.io, "weld-out/compile_commands.json", ctx.arena, .unlimited);
+    // Parsed, so the check doesn't depend on how the JSON is formatted.
+    const entries = try std.json.parseFromSliceLeaky([]const struct { file: []const u8 }, ctx.arena, commands, .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(2, entries.len);
+    try testing.expectEqualStrings("build.c", entries[0].file);
+    try testing.expectEqualStrings("src" ++ std.fs.path.sep_str ++ "my-lib.c", entries[1].file);
     // include/ is a public include now, and the library's own files still get it.
     try testing.expect(std.mem.indexOf(u8, commands, "\"include/\"") != null);
 
