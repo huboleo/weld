@@ -24,10 +24,12 @@ const ZigFlags = @import("zig_flags.zig").Flags;
 
 /// `home` holds the runtime the build script's entry points to.
 pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_flags: ZigFlags) !void {
-    var entries: std.ArrayList(Entry) = .empty;
+    var output: std.Io.Writer.Allocating = .init(ctx.arena);
+    var json: std.json.Stringify = .{ .writer = &output.writer };
+    try json.beginArray();
 
     // The build script comes first, so clangd also knows how to read build.c or build.cpp.
-    try entries.append(ctx.arena, .{
+    try json.write(Entry{
         .directory = project.root,
         .file = switch (project.language) {
             .c => "build.c",
@@ -47,21 +49,19 @@ pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_
         const linked_includes = try linkedIncludes(ctx.arena, desc, @intCast(index));
 
         for (sources.files) |file| {
-            const arguments = try prepareArguments(ctx, target, linked_includes, sources.directories, zig_flags, file);
-            const entry: Entry = .{
+            try json.write(Entry{
                 .directory = project.root,
                 .file = file,
-                .arguments = arguments,
-            };
-
-            try entries.append(ctx.arena, entry);
+                .arguments = try prepareArguments(ctx, target, linked_includes, sources.directories, zig_flags, file),
+            });
         }
     }
 
-    const json = try std.json.Stringify.valueAlloc(ctx.arena, entries.items, .{ .whitespace = .minified });
+    try json.endArray();
+
     try project.dir.writeFile(ctx.io, .{
         .sub_path = compile_commands_path,
-        .data = json,
+        .data = output.written(),
     });
 }
 
