@@ -9,6 +9,7 @@ const Project = @import("Project.zig");
 const Context = context.Context;
 const Description = description.Description;
 const Target = description.Target;
+const Sources = paths.Sources;
 
 const compile_commands_path = "weld-out/compile_commands.json";
 
@@ -24,6 +25,12 @@ const ZigFlags = @import("zig_flags.zig").Flags;
 
 /// `home` holds the runtime the build script's entry points to.
 pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_flags: ZigFlags) !void {
+    // Every target's sources first, so a missing one is reported before anything is written.
+    const all_sources = try ctx.arena.alloc(Sources, desc.targets.len);
+    for (all_sources, desc.targets) |*sources, target| {
+        sources.* = try paths.expand(ctx, project.dir, target.sources);
+    }
+
     var output: std.Io.Writer.Allocating = .init(ctx.arena);
     var json: std.json.Stringify = .{ .writer = &output.writer };
     try json.beginArray();
@@ -44,8 +51,7 @@ pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_
         }),
     });
 
-    for (desc.targets, 0..) |target, index| {
-        const sources = try paths.expand(ctx, project.dir, target.sources);
+    for (desc.targets, all_sources, 0..) |target, sources, index| {
         const linked_includes = try linkedIncludes(ctx.arena, desc, @intCast(index));
         const c_tail = try argumentsTail(ctx.arena, target, linked_includes, sources.directories, zig_flags.c_files);
         const cpp_tail = try argumentsTail(ctx.arena, target, linked_includes, sources.directories, zig_flags.cpp_files);
