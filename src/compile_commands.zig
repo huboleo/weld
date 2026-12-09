@@ -47,13 +47,36 @@ pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_
     for (desc.targets, 0..) |target, index| {
         const sources = try paths.expand(ctx, project.dir, target.sources);
         const linked_includes = try linkedIncludes(ctx.arena, desc, @intCast(index));
+        const c_tail = try argumentsTail(ctx.arena, target, linked_includes, sources.directories, zig_flags.c_files);
+        const cpp_tail = try argumentsTail(ctx.arena, target, linked_includes, sources.directories, zig_flags.cpp_files);
 
         for (sources.files) |file| {
-            try json.write(Entry{
-                .directory = project.root,
-                .file = file,
-                .arguments = try prepareArguments(ctx, target, linked_includes, sources.directories, zig_flags, file),
-            });
+            const is_c = std.mem.eql(u8, std.fs.path.extension(file), ".c");
+
+            try json.beginObject();
+            try json.objectField("directory");
+            try json.write(project.root);
+            try json.objectField("file");
+            try json.write(file);
+            try json.objectField("arguments");
+
+            try json.beginArray();
+            try json.write(if (is_c) "clang" else "clang++");
+            try json.write(if (is_c) standardFlag(target.c_standard) else standardFlag(target.cpp_standard));
+            try json.write("-c");
+            try json.write(file);
+
+            // The rest is the same for the whole target, so it gets copied in as ready JSON.
+            const tail = if (is_c) c_tail else cpp_tail;
+            if (tail.len > 0) {
+                try json.beginWriteRaw();
+                try output.writer.writeAll(tail);
+                json.endWriteRaw();
+            }
+
+            try json.endArray();
+
+            try json.endObject();
         }
     }
 
@@ -92,41 +115,36 @@ fn linkedIncludes(arena: std.mem.Allocator, desc: Description, index: u32) ![]co
     return includes.items;
 }
 
+/// The arguments after the file, the same for every file of `target` in one language. Returned as
+/// ready JSON values without the surrounding brackets, so `write` can copy them into each file's
+/// array, e.g. `"-I","include/","-iquote","src"`.
 /// `linked_includes` are the public includes of the libraries the target links (`linkedIncludes`).
 /// `source_directories` are the target's directory entries in `sources`. Each one becomes
 /// `-iquote`, so `#include "net/http.h"` works from any depth below it, while `<...>` includes
 /// never pick up a project file.
-fn prepareArguments(ctx: Context, target: Target, linked_includes: []const []const u8, source_directories: []const []const u8, zig_flags: ZigFlags, file: []const u8) ![]const []const u8 {
-    var arguments: std.ArrayList([]const u8) = .empty;
-    const is_c = std.mem.eql(u8, std.fs.path.extension(file), ".c");
-
-    if (is_c) {
-        try arguments.append(ctx.arena, "clang");
-        try arguments.append(ctx.arena, standardFlag(target.c_standard));
-    } else {
-        try arguments.append(ctx.arena, "clang++");
-        try arguments.append(ctx.arena, standardFlag(target.cpp_standard));
-    }
-
-    try arguments.append(ctx.arena, "-c");
-    try arguments.append(ctx.arena, file);
+fn argumentsTail(arena: std.mem.Allocator, target: Target, linked_includes: []const []const u8, source_directories: []const []const u8, zig_flags: []const []const u8) ![]const u8 {
+    // Its own writer, so the tail is built once per target, not once per file.
+    var bytes: std.Io.Writer.Allocating = .init(arena);
+    var json: std.json.Stringify = .{ .writer = &bytes.writer };
+    // A real array, so Stringify puts the commas and escapes the strings.
+    try json.beginArray();
 
     // A target's own files use its public includes too, not only the targets that link it.
     for ([_][]const []const u8{ target.includes, target.public_includes, linked_includes }) |list| {
         for (list) |include| {
-            try arguments.append(ctx.arena, "-I");
-            try arguments.append(ctx.arena, include);
+            try json.write("-I");
+            try json.write(include);
         }
     }
-
     for (source_directories) |directory| {
-        try arguments.append(ctx.arena, "-iquote");
-        try arguments.append(ctx.arena, directory);
+        try json.write("-iquote");
+        try json.write(directory);
     }
+    for (zig_flags) |flag| try json.write(flag);
+    try json.endArray();
 
-    try arguments.appendSlice(ctx.arena, if (is_c) zig_flags.c_files else zig_flags.cpp_files);
-
-    return arguments.items;
+    // Cuts off the `[` and the `]`. An empty array `[]` gives "".
+    return bytes.written()[1 .. bytes.written().len - 1];
 }
 
 /// Returns the compiler's flag for a C or C++ standard, e.g. "-std=c++20". `inline else` makes one
@@ -154,8 +172,9 @@ fn testTarget(sources: []const []const u8, includes: []const []const u8) Target 
     };
 }
 
-/// Checks the arguments `prepareArguments` gives for `file` in `target`.
-fn expectArguments(expected: []const []const u8, target: Target, source_directories: []const []const u8, file: []const u8) !void {
+/// Checks the arguments `write` gives the first file of `targets[0]`. The targets' sources are
+/// created first, empty: a path ending in `/` as a folder, any other as a file.
+fn expectArguments(expected: []const []const u8, targets: []const Target, links: []const description.Link) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var tmp = testing.tmpDir(.{});
@@ -164,8 +183,27 @@ fn expectArguments(expected: []const []const u8, target: Target, source_director
     defer output.deinit();
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
+    try tmp.dir.createDirPath(testing.io, "weld-out");
+    for (targets) |target| {
+        for (target.sources) |source| {
+            if (std.mem.endsWith(u8, source, "/")) {
+                try tmp.dir.createDirPath(testing.io, source);
+            } else {
+                try tmp.dir.writeFile(testing.io, .{ .sub_path = source, .data = "" });
+            }
+        }
+    }
 
-    try testing.expectEqualDeep(expected, try prepareArguments(ctx, target, &.{}, source_directories, no_zig_flags, file));
+    try write(ctx, Home.for_tests, Project.forTests(tmp.dir, .c), .{
+        .version = description.current_version,
+        .targets = targets,
+        .links = links,
+    }, no_zig_flags);
+
+    const json = try tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
+    const entries = try std.json.parseFromSliceLeaky([]const Entry, ctx.arena, json, .{});
+    // Entry 0 is the build script.
+    try testing.expectEqualDeep(expected, entries[1].arguments);
 }
 
 const no_zig_flags: ZigFlags = .{ .c_files = &.{}, .cpp_files = &.{} };
@@ -173,88 +211,59 @@ const no_zig_flags: ZigFlags = .{ .c_files = &.{}, .cpp_files = &.{} };
 // Stand-ins for Zig's real flags, which depend on the machine.
 const test_zig_flags: ZigFlags = .{ .c_files = &.{"--zig-c"}, .cpp_files = &.{"--zig-cpp"} };
 
-test "prepareArguments: Zig's flags for the file's language come last" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    const target = testTarget(&.{}, &.{});
-
-    try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "clang", "-std=gnu17", "-c", "main.c", "--zig-c" }),
-        try prepareArguments(ctx, target, &.{}, &.{}, test_zig_flags, "main.c"),
-    );
-    try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "clang++", "-std=c++23", "-c", "main.cpp", "--zig-cpp" }),
-        try prepareArguments(ctx, target, &.{}, &.{}, test_zig_flags, "main.cpp"),
-    );
+test "write: C files use clang, C++ files clang++" {
+    try expectArguments(&.{ "clang", "-std=gnu17", "-c", "main.c" }, &.{testTarget(&.{"main.c"}, &.{})}, &.{});
+    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cc" }, &.{testTarget(&.{"main.cc"}, &.{})}, &.{});
+    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cpp" }, &.{testTarget(&.{"main.cpp"}, &.{})}, &.{});
+    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cxx" }, &.{testTarget(&.{"main.cxx"}, &.{})}, &.{});
+    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.c++" }, &.{testTarget(&.{"main.c++"}, &.{})}, &.{});
 }
 
-test "prepareArguments: C files use clang, C++ files clang++" {
-    const target = testTarget(&.{}, &.{});
-
-    try expectArguments(&.{ "clang", "-std=gnu17", "-c", "main.c" }, target, &.{}, "main.c");
-    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cc" }, target, &.{}, "main.cc");
-    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cpp" }, target, &.{}, "main.cpp");
-    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cxx" }, target, &.{}, "main.cxx");
-    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.c++" }, target, &.{}, "main.c++");
-}
-
-test "prepareArguments: the standards come from the target" {
-    var target = testTarget(&.{}, &.{});
+test "write: the standards come from the target" {
+    var target = testTarget(&.{"main.c"}, &.{});
     target.c_standard = .c11;
     target.cpp_standard = .@"c++20";
+    try expectArguments(&.{ "clang", "-std=c11", "-c", "main.c" }, &.{target}, &.{});
 
-    try expectArguments(&.{ "clang", "-std=c11", "-c", "main.c" }, target, &.{}, "main.c");
-    try expectArguments(&.{ "clang++", "-std=c++20", "-c", "main.cpp" }, target, &.{}, "main.cpp");
+    target.sources = &.{"main.cpp"};
+    try expectArguments(&.{ "clang++", "-std=c++20", "-c", "main.cpp" }, &.{target}, &.{});
 }
 
-test "prepareArguments: every include gets its own -I, in order" {
+test "write: every include gets its own -I, in order" {
     try expectArguments(
         &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "include/" },
-        testTarget(&.{}, &.{"include/"}),
+        &.{testTarget(&.{"main.c"}, &.{"include/"})},
         &.{},
-        "main.c",
     );
     try expectArguments(
         &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "include/", "-I", "deps/json/" },
-        testTarget(&.{}, &.{ "include/", "deps/json/" }),
+        &.{testTarget(&.{"main.c"}, &.{ "include/", "deps/json/" })},
         &.{},
-        "main.c",
     );
 }
 
-test "prepareArguments: a target's own public includes get -I too, after its includes" {
-    var target = testTarget(&.{}, &.{"internal/"});
+test "write: a target's own public includes get -I too, after its includes" {
+    var target = testTarget(&.{"main.c"}, &.{"internal/"});
     target.public_includes = &.{"include/"};
 
     try expectArguments(
         &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "internal/", "-I", "include/" },
-        target,
+        &.{target},
         &.{},
-        "main.c",
     );
 }
 
-test "prepareArguments: linked libraries' includes come after the target's own" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    var target = testTarget(&.{}, &.{"internal/"});
-    target.public_includes = &.{"include/"};
+test "write: linked libraries' includes come after the target's own" {
+    var app = testTarget(&.{"main.c"}, &.{"internal/"});
+    app.public_includes = &.{"include/"};
+    // A library without sources: only its public includes matter here.
+    var shapes = testTarget(&.{}, &.{});
+    shapes.public_includes = &.{"shapes/include/"};
 
-    try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "internal/", "-I", "include/", "-I", "shapes/include/" }),
-        try prepareArguments(ctx, target, &.{"shapes/include/"}, &.{}, no_zig_flags, "main.c"),
+    try expectArguments(
+        &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "internal/", "-I", "include/", "-I", "shapes/include/" },
+        &.{ app, shapes },
+        &.{.{ .from = 0, .to = 1 }},
     );
 }
 
@@ -285,12 +294,13 @@ test "linkedIncludes: follows links through the chain, and counts every library 
     try testing.expectEqualDeep(@as([]const []const u8, &.{}), try linkedIncludes(arena.allocator(), desc, 3));
 }
 
-test "prepareArguments: every source directory gets its own -iquote, after the includes" {
+test "write: every source directory gets its own -iquote, after the includes" {
+    // Empty folders next to a root file: the file's path has no separator, so it's the same on
+    // Windows.
     try expectArguments(
-        &.{ "clang", "-std=gnu17", "-c", "src/main.c", "-I", "include/", "-iquote", "src", "-iquote", "lib" },
-        testTarget(&.{}, &.{"include/"}),
-        &.{ "src", "lib" },
-        "src/main.c",
+        &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "include/", "-iquote", "src", "-iquote", "lib" },
+        &.{testTarget(&.{ "main.c", "src/", "lib/" }, &.{"include/"})},
+        &.{},
     );
 }
 
