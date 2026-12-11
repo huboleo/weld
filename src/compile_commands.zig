@@ -5,6 +5,7 @@ const paths = @import("paths.zig");
 const build_script = @import("build_script.zig");
 const Home = @import("Home.zig");
 const Project = @import("Project.zig");
+const FileUpdate = @import("FileUpdate.zig");
 
 const Context = context.Context;
 const Description = description.Description;
@@ -12,6 +13,9 @@ const Target = description.Target;
 const Sources = paths.Sources;
 
 const compile_commands_path = "weld-out/compile_commands.json";
+
+/// How much JSON is collected before it's handed to `FileUpdate`.
+const chunk_size = 64 * 1024;
 
 const Entry = struct {
     directory: []const u8,
@@ -30,6 +34,10 @@ pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_
     for (all_sources, desc.targets) |*sources, target| {
         sources.* = try paths.expand(ctx, project.dir, target.sources);
     }
+
+    var read_buffer: [64 * 1024]u8 = undefined;
+    var file_update: FileUpdate = try .init(ctx.io, project.dir, compile_commands_path, &read_buffer);
+    defer file_update.deinit();
 
     var output: std.Io.Writer.Allocating = .init(ctx.arena);
     var json: std.json.Stringify = .{ .writer = &output.writer };
@@ -83,15 +91,19 @@ pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_
             try json.endArray();
 
             try json.endObject();
+
+            // The JSON so far goes to the update, so the buffer never holds more than about one chunk.
+            if (output.written().len >= chunk_size) {
+                try file_update.push(output.written());
+                output.clearRetainingCapacity();
+            }
         }
     }
 
     try json.endArray();
 
-    try project.dir.writeFile(ctx.io, .{
-        .sub_path = compile_commands_path,
-        .data = output.written(),
-    });
+    try file_update.push(output.written());
+    try file_update.finish();
 }
 
 /// The public includes of every library that `desc.targets[index]` links, directly or through
@@ -381,6 +393,36 @@ test "write: a build.cpp gets clang++ and C++23" {
         @as([]const []const u8, &.{ "clang++", "-std=c++23", "-isystem", test_runtime_include, "-c", "build.cpp", "--zig-cpp" }),
         entries[0].arguments,
     );
+}
+
+test "write: the same content keeps the file, a new source replaces it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try tmp.dir.createDirPath(testing.io, "weld-out");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.c", .data = "" });
+    const project = Project.forTests(tmp.dir, .c);
+    const no_targets: Description = .{ .version = description.current_version, .targets = &.{}, .links = &.{} };
+
+    try write(ctx, Home.for_tests, project, no_targets, test_zig_flags);
+    // Set far in the past, so any write, even one in the same clock tick, changes it.
+    const old_mtime: std.Io.Timestamp = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s);
+    try tmp.dir.setTimestamps(testing.io, compile_commands_path, .{ .modify_timestamp = .{ .new = old_mtime } });
+
+    try write(ctx, Home.for_tests, project, no_targets, test_zig_flags);
+    try testing.expectEqual(old_mtime, (try tmp.dir.statFile(testing.io, compile_commands_path, .{})).mtime);
+
+    try write(ctx, Home.for_tests, project, .{
+        .version = description.current_version,
+        .targets = &.{testTarget(&.{"main.c"}, &.{})},
+        .links = &.{},
+    }, test_zig_flags);
+    try testing.expect(!std.meta.eql(old_mtime, (try tmp.dir.statFile(testing.io, compile_commands_path, .{})).mtime));
 }
 
 test "write: a missing source is reported and no file is written" {
