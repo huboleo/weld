@@ -127,6 +127,27 @@ fn compileRunner(ctx: Context, home: Home, zig: Zig, project: Project) !void {
     }
 }
 
+/// The files the build script was compiled from, read from the depfile (`-MMD`): `build.c` and
+/// the project's headers it includes. The target, a temp `.o` name, is skipped.
+fn depfileInputs(arena: std.mem.Allocator, bytes: []const u8) ![]const []const u8 {
+    var inputs: std.ArrayList([]const u8) = .empty;
+    var tokenizer: std.Build.Cache.DepTokenizer = .{ .bytes = bytes };
+    while (tokenizer.next()) |token| {
+        switch (token) {
+            .target, .target_must_resolve => {},
+            .prereq => |path| try inputs.append(arena, path),
+            // A path with escapes, e.g. `my\ headers/util.h`: resolve turns it into `my headers/util.h`.
+            .prereq_must_resolve => {
+                var path: std.ArrayList(u8) = .empty;
+                try token.resolve(arena, &path);
+                try inputs.append(arena, path.items);
+            },
+            else => return error.InvalidDepFile,
+        }
+    }
+    return inputs.items;
+}
+
 /// The build script's command as clangd should see it: the same flags as in compileRunner,
 /// without the runtime library and the output, which only matter for linking.
 pub fn compileCommand(ctx: Context, home: Home, language: Language) ![]const []const u8 {
@@ -271,6 +292,8 @@ test "compileRunner: the depfile lists the project's headers, not weld's" {
     const depfile = try tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
     try testing.expect(std.mem.indexOf(u8, depfile, "shared/names.h") != null);
     try testing.expect(std.mem.indexOf(u8, depfile, "build.h") == null);
+    // The compiler's real output reads back as the script and its header.
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "build.c", "shared/names.h" }), try depfileInputs(ctx.arena, depfile));
 }
 
 test "compileRunner: a C++ depfile lists build.cpp's headers" {
@@ -299,6 +322,48 @@ test "compileRunner: a C++ depfile lists build.cpp's headers" {
     // Two sources in one command would race for the one depfile, so build.cpp must be the only one.
     const depfile = try tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
     try testing.expect(std.mem.indexOf(u8, depfile, "shared/names.hpp") != null);
+}
+
+test "depfileInputs: the prerequisites in order, without the target" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // A `\` at the end of a line continues the list on the next one.
+    const depfile =
+        \\/tmp/build-runner-4f2a.o: build.c src/config.h \
+        \\  src/util.h
+        \\
+    ;
+
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "build.c", "src/config.h", "src/util.h" }),
+        try depfileInputs(arena.allocator(), depfile),
+    );
+}
+
+test "depfileInputs: an escaped space is part of the path" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "build.c", "my headers/util.h" }),
+        try depfileInputs(arena.allocator(), "build.o: build.c my\\ headers/util.h\n"),
+    );
+}
+
+test "depfileInputs: a target without prerequisites gives none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    try testing.expectEqual(0, (try depfileInputs(arena.allocator(), "build.o:\n")).len);
+}
+
+test "depfileInputs: a broken depfile is an error" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // A target without its `:`, e.g. from a write that was cut off.
+    try testing.expectError(error.InvalidDepFile, depfileInputs(arena.allocator(), "build.o"));
 }
 
 test "compileRunner: a script that doesn't compile shows the compiler's errors" {
