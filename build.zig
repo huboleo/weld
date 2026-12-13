@@ -8,6 +8,12 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("shared/description.zig"),
     });
 
+    const serialize = b.createModule(.{
+        .root_source_file = b.path("shared/serialize.zig"),
+    });
+
+    description.addImport("serialize", serialize);
+
     const exe = b.addExecutable(.{
         .name = "weld",
         .root_module = b.createModule(.{
@@ -45,6 +51,7 @@ pub fn build(b: *std.Build) void {
     runtime.root_module.addImport("description", description);
 
     exe.root_module.addImport("description", description);
+    exe.root_module.addImport("serialize", serialize);
 
     // build.h as Zig declarations, so the runtime's tests can compare the
     // runtime's hand-written mirrors against the real C structs.
@@ -148,8 +155,19 @@ pub fn build(b: *std.Build) void {
 
     const run_description_tests = b.addRunArtifact(description_tests);
 
+    const serialize_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("shared/serialize.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    const run_serialize_tests = b.addRunArtifact(serialize_tests);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_runtime_tests.step);
     test_step.dependOn(&run_description_tests.step);
+    test_step.dependOn(&run_serialize_tests.step);
 }
