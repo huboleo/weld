@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const description = @import("description");
+const serialize = @import("serialize");
+const StringTable = serialize.StringTable;
 
 // Mirrors of the structs in include/weld/build.h. `extern struct` gives them
 // the C layout, so the field order and types must match the header exactly.
@@ -38,6 +40,7 @@ const Options = union(description.Target.Kind) {
 
 const Build = struct {
     arena: std.mem.Allocator,
+    table: StringTable = .{},
     targets: std.ArrayList(description.Target) = .empty,
     links: std.ArrayList(description.Link) = .empty,
 };
@@ -92,24 +95,30 @@ fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
 
     build(&b);
 
-    const bytes = std.json.Stringify.valueAlloc(b.arena, description.Description{
-        .version = description.current_version,
-        .targets = b.targets.items,
-        .links = b.links.items,
-    }, .{}) catch @panic("out of memory");
-
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
 
-    std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = out,
-        .data = bytes,
-    }) catch |err| {
+    writeDescription(io, out, &b) catch |err| {
         std.debug.print("cannot write {s}: {t}\n", .{ out, err });
         return 1;
     };
 
     return 0;
+}
+
+/// Writes the description to `path` in the binary format, replacing any old file.
+fn writeDescription(io: std.Io, path: []const u8, b: *const Build) !void {
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+
+    // No buffer: `serialize.write` hands all its parts to the OS in one write.
+    var file_writer = file.writer(io, &.{});
+    serialize.write(description.Description, &file_writer.interface, .{
+        .string_bytes = b.table.bytes.items,
+        .lists = b.table.lists.items,
+        .targets = b.targets.items,
+        .links = b.links.items,
+    }) catch return file_writer.err.?;
 }
 
 fn addTarget(b: *Build, options: Options) !*Handle {
@@ -118,31 +127,30 @@ fn addTarget(b: *Build, options: Options) !*Handle {
         inline else => |o, kind| {
             const function = "weld_add_" ++ @tagName(kind);
 
-            const raw_name = std.mem.span(o.name orelse "");
-            if (raw_name.len == 0) {
+            const name = std.mem.span(o.name orelse "");
+            if (name.len == 0) {
                 fail("{s}: name is missing", .{function});
             }
-            if (!description.isValidName(raw_name)) {
-                fail("{s}(\"{s}\"): a name may only contain letters, digits, '_', '-' and '.', and can't start with '.' or '-'", .{ function, raw_name });
+            if (!description.isValidName(name)) {
+                fail("{s}(\"{s}\"): a name may only contain letters, digits, '_', '-' and '.', and can't start with '.' or '-'", .{ function, name });
             }
 
             for (b.targets.items) |existing| {
-                if (std.ascii.eqlIgnoreCase(existing.name, raw_name)) {
-                    fail("{s}(\"{s}\"): a target named \"{s}\" already exists", .{ function, raw_name, existing.name });
+                const existing_name = existing.name.slice(b.table.bytes.items);
+                if (std.ascii.eqlIgnoreCase(existing_name, name)) {
+                    fail("{s}(\"{s}\"): a target named \"{s}\" already exists", .{ function, name, existing_name });
                 }
             }
 
-            const name = try b.arena.dupe(u8, raw_name);
-
-            const sources = try copyStrings(b.arena, o.sources, .{ .function = function, .target = name, .field = "sources" });
+            const sources = try stringSlices(b.arena, o.sources, .{ .function = function, .target = name, .field = "sources" });
             if (sources.len == 0) {
                 fail("{s}(\"{s}\"): sources is missing", .{ function, name });
             }
 
-            const includes = try copyStrings(b.arena, o.includes, .{ .function = function, .target = name, .field = "includes" });
+            const includes = try stringSlices(b.arena, o.includes, .{ .function = function, .target = name, .field = "includes" });
 
             const public_includes = if (kind == .library)
-                try copyStrings(b.arena, o.public_includes, .{ .function = function, .target = name, .field = "public_includes" })
+                try stringSlices(b.arena, o.public_includes, .{ .function = function, .target = name, .field = "public_includes" })
             else
                 &.{};
 
@@ -151,10 +159,10 @@ fn addTarget(b: *Build, options: Options) !*Handle {
 
             try b.targets.append(b.arena, .{
                 .kind = kind,
-                .name = name,
-                .sources = sources,
-                .includes = includes,
-                .public_includes = public_includes,
+                .name = try b.table.addString(b.arena, name),
+                .sources = try b.table.addStringList(b.arena, sources),
+                .includes = try b.table.addStringList(b.arena, includes),
+                .public_includes = try b.table.addStringList(b.arena, public_includes),
                 .c_standard = c_standard,
                 .cpp_standard = cpp_standard,
             });
@@ -184,8 +192,8 @@ fn link(comptime kind: description.Target.Kind, maybe_target: ?*Handle, maybe_li
     const lib = maybe_lib orelse fail("{s}: lib is NULL", .{function});
 
     const b = target.build;
-    const target_name = b.targets.items[target.index].name;
-    const lib_name = b.targets.items[lib.index].name;
+    const target_name = b.targets.items[target.index].name.slice(b.table.bytes.items);
+    const lib_name = b.targets.items[lib.index].name.slice(b.table.bytes.items);
 
     // In C, passing the wrong kind of handle is only a warning, so both kinds are checked here.
     if (b.targets.items[target.index].kind != kind) {
@@ -235,19 +243,18 @@ export fn weld_library_link(target: ?*Handle, lib: ?*Handle) void {
     link(.library, target, lib) catch @panic("out of memory");
 }
 
-/// Copies a C list of strings into the arena, so nothing points into the
-/// script's memory after the call. A null list gives an empty slice; a NULL
-/// entry ends the script with an error message.
-fn copyStrings(arena: std.mem.Allocator, list: WeldStrings, origin: Origin) ![]const []const u8 {
+/// The C list as slices of the script's own text. A null list gives an empty slice; a NULL entry
+/// ends the script with an error message.
+fn stringSlices(arena: std.mem.Allocator, list: WeldStrings, origin: Origin) ![]const []const u8 {
     const items = list.items orelse return &.{};
 
-    const copy = try arena.alloc([]const u8, list.count);
-    for (items[0..list.count], copy, 0..) |item, *slot, i| {
+    const slices = try arena.alloc([]const u8, list.count);
+    for (items[0..list.count], slices, 0..) |item, *slot, i| {
         const ptr = item orelse fail("{s}(\"{s}\"): {s}[{d}] is NULL", .{ origin.function, origin.target, origin.field, i });
-        slot.* = try arena.dupe(u8, std.mem.span(ptr));
+        slot.* = std.mem.span(ptr);
     }
 
-    return copy;
+    return slices;
 }
 
 /// Turns the number a script passed into a standard. 0 means the script left

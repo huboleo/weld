@@ -49,6 +49,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     runtime.root_module.addImport("description", description);
+    runtime.root_module.addImport("serialize", serialize);
 
     exe.root_module.addImport("description", description);
     exe.root_module.addImport("serialize", serialize);
@@ -140,6 +141,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     runtime_tests.root_module.addImport("description", description);
+    runtime_tests.root_module.addImport("serialize", serialize);
     runtime_tests.root_module.addImport("build_h", build_h.createModule());
 
     const run_runtime_tests = b.addRunArtifact(runtime_tests);
@@ -152,6 +154,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    description_tests.root_module.addImport("serialize", serialize);
 
     const run_description_tests = b.addRunArtifact(description_tests);
 

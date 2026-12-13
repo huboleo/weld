@@ -2,6 +2,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const builtin = @import("builtin");
 const description = @import("description");
+const serialize = @import("serialize");
 const Context = context.Context;
 const Description = description.Description;
 const Home = @import("Home.zig");
@@ -45,7 +46,7 @@ fn isReadOnly(permissions: std.Io.File.Permissions) bool {
 
 // The project's own files, in its out_dir.
 const runner_name = "build-runner" ++ builtin.target.exeFileExt();
-const description_name = "description.json";
+const description_name = "description";
 // The headers the build script included, written by the compiler (-MMD) for the next run's
 // fingerprint. System and -isystem headers are left out: the Zig version and runtime hash cover them.
 const depfile_name = "build-runner.d";
@@ -182,23 +183,30 @@ fn runRunner(ctx: Context, project: Project) !void {
     }
 }
 
-/// Reads back the description the build runner wrote, and checks that it uses the current version.
+/// Reads back the description the build runner wrote.
 fn readDescription(ctx: Context, project: Project) !Description {
     const description_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, description_name });
-    const bytes = try project.dir.readFileAlloc(ctx.io, description_path, ctx.arena, .unlimited);
-    const desc = try std.json.parseFromSliceLeaky(Description, ctx.arena, bytes, .{});
-    if (desc.version != description.current_version) {
-        try ctx.err.print("{s} has version {d}, expected {d}\n", .{ description_path, desc.version, description.current_version });
-        return error.AlreadyReported;
-    }
+    const file = try project.dir.openFile(ctx.io, description_path, .{});
+    defer file.close(ctx.io);
 
-    return desc;
+    // No buffer: `serialize.read` reads straight into the slices it allocates.
+    var file_reader = file.reader(ctx.io, &.{});
+    const size = try file_reader.getSize();
+    return Description.read(ctx.arena, &file_reader.interface, size) catch |err| switch (err) {
+        error.ReadFailed => return file_reader.err.?,
+        error.WrongFormat, error.WrongVersion, error.WrongSize, error.EndOfStream, error.InvalidDescription => {
+            try ctx.err.print("{s} isn't a description this weld can read ({t})\n", .{ description_path, err });
+            return error.AlreadyReported;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
 }
 
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 const testContext = context.testContext;
+const TextTarget = description.TextTarget;
 // Where Project.forTests puts the project's files, relative to its dir.
 const test_runner_path = "weld-out/" ++ runner_name;
 const test_description_path = "weld-out/" ++ description_name;
@@ -443,8 +451,9 @@ test "runRunner: a working script writes the description" {
 
     try runRunner(ctx, Project.forTests(tmp.dir, .c));
 
-    const json = try tmp.dir.readFileAlloc(testing.io, test_description_path, arena.allocator(), .unlimited);
-    try testing.expect(std.mem.indexOf(u8, json, "\"kind\":\"executable\"") != null);
+    const desc = try readDescription(ctx, Project.forTests(tmp.dir, .c));
+    try testing.expectEqual(1, desc.targets.len);
+    try testing.expectEqual(.executable, desc.targets[0].kind);
 }
 
 test "runRunner: a script that fails is reported" {
@@ -650,16 +659,10 @@ test "readDescription: reads back what the build runner wrote" {
 
     const desc = try readDescription(ctx, Project.forTests(tmp.dir, .c));
 
-    try testing.expectEqual(1, desc.targets.len);
-    const target = desc.targets[0];
-    try testing.expectEqual(.library, target.kind);
     // The template is used as it is; `weld init` replaces WELD_NAME with the project's name.
-    try testing.expectEqualStrings("WELD_NAME", target.name);
-    try testing.expectEqual(1, target.sources.len);
-    try testing.expectEqualStrings("src/", target.sources[0]);
-    try testing.expectEqual(0, target.includes.len);
-    try testing.expectEqual(1, target.public_includes.len);
-    try testing.expectEqualStrings("include/", target.public_includes[0]);
+    try testing.expectEqualDeep(@as([]const TextTarget, &.{
+        .{ .kind = .library, .name = "WELD_NAME", .sources = &.{"src/"}, .public_includes = &.{"include/"} },
+    }), try description.toText(ctx.arena, desc));
 }
 
 test "readDescription: a different version is reported" {
@@ -672,16 +675,18 @@ test "readDescription: a different version is reported" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = "{\"version\":0,\"targets\":[],\"links\":[]}" });
+    // A valid header with version 0 and four empty slices.
+    const header = [_]u32{ Description.magic, 0, 0, 0, 0, 0 };
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = std.mem.asBytes(&header) });
 
     try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(tmp.dir, .c)));
     // The path comes from std.fs.path.join, so it has "\" on Windows.
     const path = try std.fs.path.join(ctx.arena, &.{ "weld-out", description_name });
-    const expected = try std.fmt.allocPrint(ctx.arena, "{s} has version 0, expected 1\n", .{path});
+    const expected = try std.fmt.allocPrint(ctx.arena, "{s} isn't a description this weld can read (WrongVersion)\n", .{path});
     try testing.expectEqualStrings(expected, output.written());
 }
 
-test "readDescription: a missing version doesn't parse" {
+test "readDescription: an old JSON description is reported" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var tmp = testing.tmpDir(.{});
@@ -691,9 +696,34 @@ test "readDescription: a missing version doesn't parse" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = "{\"targets\":[]}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = "{\"version\":1,\"targets\":[],\"links\":[]}" });
 
-    try testing.expectError(error.MissingField, readDescription(ctx, Project.forTests(tmp.dir, .c)));
+    try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(tmp.dir, .c)));
+    const path = try std.fs.path.join(ctx.arena, &.{ "weld-out", description_name });
+    const expected = try std.fmt.allocPrint(ctx.arena, "{s} isn't a description this weld can read (WrongFormat)\n", .{path});
+    try testing.expectEqualStrings(expected, output.written());
+}
+
+test "readDescription: a file with the right sizes but a bad value is reported" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try tmp.dir.createDirPath(testing.io, "weld-out");
+    // One target, linking target 5, which doesn't exist.
+    const desc: Description = try description.fromText(ctx.arena, &.{.{ .sources = &.{"src/"} }}, &.{.{ .from = 0, .to = 5 }});
+    var bytes: std.Io.Writer.Allocating = .init(ctx.arena);
+    try serialize.write(Description, &bytes.writer, desc);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = bytes.written() });
+
+    try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(tmp.dir, .c)));
+    const path = try std.fs.path.join(ctx.arena, &.{ "weld-out", description_name });
+    const expected = try std.fmt.allocPrint(ctx.arena, "{s} isn't a description this weld can read (InvalidDescription)\n", .{path});
+    try testing.expectEqualStrings(expected, output.written());
 }
 
 test "describe: runs the build script and returns its targets" {
@@ -709,12 +739,10 @@ test "describe: runs the build script and returns its targets" {
 
     const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c));
 
-    try testing.expectEqual(1, desc.targets.len);
-    try testing.expectEqual(.executable, desc.targets[0].kind);
     // The template is used as it is; `weld init` replaces WELD_NAME with the project's name.
-    try testing.expectEqualStrings("WELD_NAME", desc.targets[0].name);
-    try testing.expectEqual(.gnu17, desc.targets[0].c_standard);
-    try testing.expectEqual(.@"c++23", desc.targets[0].cpp_standard);
+    try testing.expectEqualDeep(@as([]const TextTarget, &.{
+        .{ .kind = .executable, .name = "WELD_NAME", .sources = &.{"src/"}, .c_standard = .gnu17, .cpp_standard = .@"c++23" },
+    }), try description.toText(ctx.arena, desc));
 }
 
 test "describe: runs a C++ build script and returns its targets" {
@@ -746,31 +774,21 @@ test "describe: runs a C++ build script and returns its targets" {
 
     const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++"));
 
-    try testing.expectEqual(2, desc.targets.len);
-
-    const executable = desc.targets[0];
-    try testing.expectEqual(.executable, executable.kind);
-    try testing.expectEqualStrings("app", executable.name);
-    try testing.expectEqual(1, executable.sources.len);
-    try testing.expectEqualStrings("src/", executable.sources[0]);
-    try testing.expectEqual(0, executable.includes.len);
-    try testing.expectEqual(.gnu17, executable.c_standard);
-    try testing.expectEqual(.@"c++23", executable.cpp_standard);
-
-    const library = desc.targets[1];
-    try testing.expectEqual(.library, library.kind);
-    try testing.expectEqualStrings("shapes", library.name);
-    try testing.expectEqual(2, library.sources.len);
-    try testing.expectEqualStrings("lib/", library.sources[0]);
-    try testing.expectEqualStrings("extra/circle.cpp", library.sources[1]);
-    try testing.expectEqual(1, library.includes.len);
-    try testing.expectEqualStrings("include/", library.includes[0]);
-    try testing.expectEqual(.c11, library.c_standard);
-    try testing.expectEqual(.@"c++20", library.cpp_standard);
+    try testing.expectEqualDeep(@as([]const TextTarget, &.{
+        .{ .kind = .executable, .name = "app", .sources = &.{"src/"}, .c_standard = .gnu17, .cpp_standard = .@"c++23" },
+        .{
+            .kind = .library,
+            .name = "shapes",
+            .sources = &.{ "lib/", "extra/circle.cpp" },
+            .includes = &.{"include/"},
+            .c_standard = .c11,
+            .cpp_standard = .@"c++20",
+        },
+    }), try description.toText(ctx.arena, desc));
 }
 
 /// What src/fixtures/every_field.c and every_field.cpp declare. Both scripts must give exactly this.
-const every_field_targets = [_]description.Target{
+const every_field_targets = [_]TextTarget{
     .{
         .kind = .executable,
         .name = "tool",
@@ -822,7 +840,7 @@ fn expectEveryField(language: Language, script: []const u8) !void {
 
     const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, language));
 
-    try testing.expectEqualDeep(@as([]const description.Target, &every_field_targets), desc.targets);
+    try testing.expectEqualDeep(@as([]const TextTarget, &every_field_targets), try description.toText(ctx.arena, desc));
     try testing.expectEqualDeep(@as([]const description.Link, &every_field_links), desc.links);
 }
 
