@@ -3,6 +3,7 @@
 //! never leave the machine that wrote them.
 
 const std = @import("std");
+pub const StringTable = @import("StringTable.zig");
 
 /// Writes `value`. `T` must be a struct whose fields are all slices, with `pub const magic: u32`
 /// and `pub const version: u32`, so each format names itself.
@@ -114,6 +115,11 @@ fn checkElement(comptime E: type, comptime where: []const u8) void {
 }
 
 // ---------------------------------------------------------------- tests
+
+// Zig only runs the tests of files a test reaches, and StringTable is reached only through here.
+test {
+    _ = StringTable;
+}
 
 const testing = std.testing;
 
