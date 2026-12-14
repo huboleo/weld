@@ -46,4 +46,5 @@ test {
     _ = @import("Home.zig");
     _ = @import("Project.zig");
     _ = @import("FileUpdate.zig");
+    _ = @import("Manifest.zig");
 }
