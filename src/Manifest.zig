@@ -74,6 +74,22 @@ pub fn findChangedFiles(manifest: Manifest, arena: std.mem.Allocator, io: std.Io
     return changed;
 }
 
+/// Whether the output at `path` can be reused: it was built with the same inputs hash, and none of
+/// its files changed. `changed` comes from `findChangedFiles`.
+pub fn isUpToDate(manifest: Manifest, path: []const u8, inputs_hash: u64, changed: std.DynamicBitSetUnmanaged) bool {
+    for (manifest.outputs) |output| {
+        if (!std.mem.eql(u8, output.path.slice(manifest.string_bytes), path)) continue;
+
+        if (output.inputs_hash != inputs_hash) return false;
+        for (output.files.slice(manifest.lists)) |position| {
+            if (changed.isSet(position)) return false;
+        }
+        return true;
+    }
+    // Not in the manifest, so it was never built.
+    return false;
+}
+
 /// A file that some output was built from, as it looked last time.
 pub const File = extern struct {
     size: u64,
@@ -448,4 +464,40 @@ test "findChangedFiles: a file with the same size and mtime isn't read" {
     };
     const changed = try manifest.findChangedFiles(arena.allocator(), std.testing.io, tmp.dir);
     try std.testing.expect(!changed.isSet(0));
+}
+
+test "isUpToDate: the same inputs hash and no changed files" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    // files: main.c (0), util.c (1), util.h (2), which both outputs use.
+    var builder: Builder = .{};
+    try builder.addOutput(arena.allocator(), "main.o", 5, &.{ 0, 2 });
+    try builder.addOutput(arena.allocator(), "util.o", 6, &.{ 1, 2 });
+    const manifest: Manifest = .{
+        .string_bytes = builder.table.bytes.items,
+        .lists = builder.table.lists.items,
+        .files = &.{},
+        .outputs = builder.outputs.items,
+    };
+    var changed: std.DynamicBitSetUnmanaged = try .initEmpty(arena.allocator(), 3);
+
+    // Nothing changed.
+    try std.testing.expect(manifest.isUpToDate("main.o", 5, changed));
+    try std.testing.expect(manifest.isUpToDate("util.o", 6, changed));
+
+    // Another inputs hash, and an output that was never built.
+    try std.testing.expect(!manifest.isUpToDate("main.o", 99, changed));
+    try std.testing.expect(!manifest.isUpToDate("new.o", 5, changed));
+
+    // util.c is only used by util.o.
+    changed.set(1);
+    try std.testing.expect(manifest.isUpToDate("main.o", 5, changed));
+    try std.testing.expect(!manifest.isUpToDate("util.o", 6, changed));
+
+    // util.h is used by both.
+    changed.unset(1);
+    changed.set(2);
+    try std.testing.expect(!manifest.isUpToDate("main.o", 5, changed));
+    try std.testing.expect(!manifest.isUpToDate("util.o", 6, changed));
 }
