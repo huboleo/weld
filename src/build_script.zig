@@ -15,13 +15,13 @@ const runtime_lib = @embedFile("libweld_runtime.a");
 const build_h = @embedFile("weld/build.h");
 const build_hpp = @embedFile("weld/build.hpp");
 
-// The runtime's files, relative to home.runtime_dir (see writeRuntime).
+// The runtime's files, relative to home.runtime_dir (see ensureRuntimeIsInstalled).
 // The include folder is passed as -isystem, not -I: the headers are weld's, so like a system
 // header they get no warnings or clang-tidy hints in the user's project.
 const runtime_include_sub_path = "include";
 const runtime_lib_sub_path = "lib/libweld_runtime.a";
 
-/// Every file of the runtime with its contents, so writeRuntime writes them in one loop. The
+/// Every file of the runtime with its contents, so ensureRuntimeIsInstalled writes them in one loop. The
 /// sub-paths must match runtime_files in build.zig, which hashes them into runtime_dir's name.
 const runtime_files = [_]struct { sub_path: []const u8, data: []const u8 }{
     // include/weld/, so <weld/build.h> resolves.
@@ -71,7 +71,7 @@ pub fn describe(ctx: Context, home: Home, zig: Zig, project: Project) !Descripti
     defer lock.close(ctx.io);
 
     // Before the check below: clangd reads the runtime's headers, even when nothing is compiled.
-    try writeRuntime(ctx, home);
+    try ensureRuntimeIsInstalled(ctx, home);
 
     const inputs_hash = Manifest.hashCommand(try runnerArgv(ctx, home, zig, project));
     if (try savedDescription(ctx, project, inputs_hash)) |desc| return desc;
@@ -113,10 +113,10 @@ fn savedDescription(ctx: Context, project: Project, inputs_hash: u64) !?Descript
     return desc;
 }
 
-/// Writes the embedded runtime into weld's home, read-only, where every project's build script
-/// is compiled against it. An existing runtime_dir is left as it is: its name is the hash of
-/// exactly these files, so it can't hold a different runtime.
-fn writeRuntime(ctx: Context, home: Home) !void {
+/// Writes the embedded runtime into weld's home, read-only, if it isn't there yet. Every project's
+/// build script is compiled against it. An existing runtime_dir is left as it is: its name is the
+/// hash of exactly these files, so it can't hold a different runtime.
+fn ensureRuntimeIsInstalled(ctx: Context, home: Home) !void {
     if (try context.fileExists(ctx, home.runtime_dir)) return;
 
     // So two welds don't write the same .tmp folder at once.
@@ -160,7 +160,7 @@ fn runnerArgv(ctx: Context, home: Home, zig: Zig, project: Project) ![]const []c
     return ctx.arena.dupe([]const u8, &.{ zig.exe, zig_drivers.get(lang), script_stds.get(lang), "-isystem", include_dir, script_names.get(lang), lib_path, "-o", runner_path, "-MMD", "-MF", depfile_path });
 }
 
-/// Compiles the project's build script and links it with the runtime (written by writeRuntime) into the build runner.
+/// Compiles the project's build script and links it with the runtime (written by ensureRuntimeIsInstalled) into the build runner.
 /// Compiler errors are shown to the user unchanged.
 fn compileRunner(ctx: Context, home: Home, zig: Zig, project: Project) !void {
     // The compiler doesn't create the runner's folder itself.
@@ -295,7 +295,7 @@ const test_depfile_path = "weld-out/" ++ depfile_name;
 const test_manifest_path = "weld-out/" ++ manifest_name;
 // The tests that compile a build script use Zig.real_for_tests.
 
-test "writeRuntime: writes every file into weld's home, read-only" {
+test "ensureRuntimeIsInstalled: writes every file into weld's home, read-only" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var tmp = testing.tmpDir(.{});
@@ -305,7 +305,7 @@ test "writeRuntime: writes every file into weld's home, read-only" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
-    try writeRuntime(ctx, Home.for_tests);
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
     for (runtime_files) |file| {
         const path = try runtimePath(ctx, Home.for_tests, file.sub_path);
@@ -318,7 +318,7 @@ test "writeRuntime: writes every file into weld's home, read-only" {
     try testing.expect(!try context.fileExists(ctx, try std.mem.concat(ctx.arena, u8, &.{ Home.for_tests.runtime_dir, ".tmp" })));
 }
 
-test "writeRuntime: an existing runtime folder is left as it is" {
+test "ensureRuntimeIsInstalled: an existing runtime folder is left as it is" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var tmp = testing.tmpDir(.{});
@@ -330,7 +330,7 @@ test "writeRuntime: an existing runtime folder is left as it is" {
     try tmp.dir.createDirPath(testing.io, Home.for_tests.runtime_dir);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = try runtimePath(ctx, Home.for_tests, "marker"), .data = "old" });
 
-    try writeRuntime(ctx, Home.for_tests);
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
     try tmp.dir.access(testing.io, try runtimePath(ctx, Home.for_tests, "marker"), .{});
     try testing.expect(!try context.fileExists(ctx, try runtimePath(ctx, Home.for_tests, runtime_lib_sub_path)));
@@ -349,7 +349,7 @@ test "compileRunner: links a build script with the runtime" {
     ctx.arena = arena.allocator();
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
-    try writeRuntime(ctx, Home.for_tests);
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
     try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c));
 
@@ -375,7 +375,7 @@ test "compileRunner: the depfile lists the project's headers, not weld's" {
         \\void build(weld_build* b) { (void)b; }
         ,
     });
-    try writeRuntime(ctx, Home.for_tests);
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
     try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c));
 
@@ -405,7 +405,7 @@ test "compileRunner: a C++ depfile lists build.cpp's headers" {
         \\void build(weld::Build&) {}
         ,
     });
-    try writeRuntime(ctx, Home.for_tests);
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
     try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++"));
 
@@ -503,7 +503,7 @@ test "compileRunner: a script that doesn't compile shows the compiler's errors" 
     ctx.arena = arena.allocator();
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "void build(weld_build* b) { oops }" });
-    try writeRuntime(ctx, Home.for_tests);
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
     try testing.expectError(error.AlreadyReported, compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c)));
     try testing.expect(std.mem.indexOf(u8, output.written(), "error:") != null);
@@ -526,7 +526,7 @@ test "compileRunner: compiles build.cpp as C++23" {
         \\void build(weld::Build&) {}
         ,
     });
-    try writeRuntime(ctx, Home.for_tests);
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
     try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++"));
 
@@ -543,7 +543,7 @@ test "compileRunner: a C++ script that doesn't compile shows the compiler's erro
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "void build(weld::Build& b) { oops }" });
-    try writeRuntime(ctx, Home.for_tests);
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
     try testing.expectError(error.AlreadyReported, compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++")));
     try testing.expect(std.mem.indexOf(u8, output.written(), "error:") != null);
@@ -552,7 +552,7 @@ test "compileRunner: a C++ script that doesn't compile shows the compiler's erro
 /// Writes `script` as build.c and compiles it into the build runner.
 fn prepareRunner(ctx: Context, script: []const u8) !void {
     try ctx.cwd.writeFile(ctx.io, .{ .sub_path = "build.c", .data = script });
-    try writeRuntime(ctx, Home.for_tests);
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
     try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(ctx.cwd, .c));
 }
 
