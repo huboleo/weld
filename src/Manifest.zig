@@ -51,6 +51,29 @@ pub fn check(manifest: Manifest) error{InvalidManifest}!void {
     }
 }
 
+/// Finds the files that changed since the manifest was written: bit i is set if files[i] did.
+/// The files' paths are relative to `dir`.
+pub fn findChangedFiles(manifest: Manifest, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.DynamicBitSetUnmanaged {
+    // Every file counts as changed until we know it's the same. A file that's missing or can't be
+    // read stays changed: the rebuild will report what's wrong with it.
+    var changed: std.DynamicBitSetUnmanaged = try .initFull(arena, manifest.files.len);
+
+    for (manifest.files, 0..) |file, i| {
+        const path = file.path.slice(manifest.string_bytes);
+        const stat = dir.statFile(io, path, .{}) catch continue;
+        if (stat.size != file.size) continue;
+
+        // Only a file whose mtime doesn't match, or can't be trusted (0), has to be read.
+        if (file.mtime == 0 or stat.mtime.nanoseconds != file.mtime) {
+            const hash = hashFile(io, dir, path) catch continue;
+            if (hash != file.hash) continue;
+        }
+
+        changed.unset(i);
+    }
+    return changed;
+}
+
 /// A file that some output was built from, as it looked last time.
 pub const File = extern struct {
     size: u64,
@@ -370,4 +393,59 @@ test "write: read gives back what the builder collected" {
     try std.testing.expectEqualStrings("build-runner", output.path.slice(manifest.string_bytes));
     try std.testing.expectEqual(5, output.inputs_hash);
     try std.testing.expectEqualSlices(u32, &.{ build_c, util_h }, output.files.slice(manifest.lists));
+}
+
+test "findChangedFiles: only files with different content, or missing ones" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old: std.Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } };
+    var builder: Builder = .{};
+    for ([_][]const u8{ "same.h", "touched.h", "edited.h", "longer.h", "deleted.h", "recent.h" }) |path| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = "int x = 1;" });
+        // recent.h keeps its new mtime, so 0 is stored for it.
+        if (!std.mem.eql(u8, path, "recent.h")) {
+            try tmp.dir.setTimestamps(std.testing.io, path, .{ .modify_timestamp = old });
+        }
+        _ = try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, path);
+    }
+
+    // Writing a file also gives it a new mtime.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "touched.h", .data = "int x = 1;" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "edited.h", .data = "int x = 2;" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "longer.h", .data = "int x = 100;" });
+    try tmp.dir.deleteFile(std.testing.io, "deleted.h");
+
+    const manifest: Manifest = .{
+        .string_bytes = builder.table.bytes.items,
+        .lists = builder.table.lists.items,
+        .files = builder.files.items,
+        .outputs = builder.outputs.items,
+    };
+    const changed = try manifest.findChangedFiles(arena.allocator(), std.testing.io, tmp.dir);
+    for ([_]bool{ false, false, true, true, true, false }, 0..) |expected, i| {
+        try std.testing.expectEqual(expected, changed.isSet(i));
+    }
+}
+
+test "findChangedFiles: a file with the same size and mtime isn't read" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const mtime = 1_000_000_000 * std.time.ns_per_s;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "util.h", .data = "int x = 1;" });
+    try tmp.dir.setTimestamps(std.testing.io, "util.h", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = mtime } } });
+
+    // The stored hash is wrong, so reading the file would mark it as changed.
+    const manifest: Manifest = .{
+        .string_bytes = "util.h\x00",
+        .lists = &.{},
+        .files = &.{.{ .size = 10, .mtime = mtime, .hash = 0, .path = @fromBackingInt(0) }},
+        .outputs = &.{},
+    };
+    const changed = try manifest.findChangedFiles(arena.allocator(), std.testing.io, tmp.dir);
+    try std.testing.expect(!changed.isSet(0));
 }
