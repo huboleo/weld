@@ -292,6 +292,7 @@ const TextTarget = description.TextTarget;
 const test_runner_path = "weld-out/" ++ runner_name;
 const test_description_path = "weld-out/" ++ description_name;
 const test_depfile_path = "weld-out/" ++ depfile_name;
+const test_manifest_path = "weld-out/" ++ manifest_name;
 // The tests that compile a build script use Zig.real_for_tests.
 
 test "writeRuntime: writes every file into weld's home, read-only" {
@@ -1017,4 +1018,87 @@ test "describe: from a subfolder, everything happens in the project's root" {
     try testing.expectEqual(1, desc.targets.len);
     try tmp.dir.access(testing.io, test_description_path, .{});
     try testing.expect(!try context.fileExists(ctx, "weld-out"));
+}
+
+/// A build script that takes its target's name from a header, so the tests below can change both.
+const named_script =
+    \\#include <weld/build.h>
+    \\#include "name.h"
+    \\void build(weld_build *b) {
+    \\    weld_executable_options options = { .name = NAME, .sources = WELD_LIST("src/") };
+    \\    weld_add_executable(b, &options);
+    \\}
+    \\
+;
+
+/// Runs describe on named_script, and checks whether it built again or used the saved
+/// description, and that the target is called `name`.
+fn expectDescribe(ctx: Context, home: Home, expected: enum { built, saved }, name: []const u8) !void {
+    // Deleted first, so the runner is only there afterwards if describe compiled it again.
+    ctx.cwd.deleteFile(ctx.io, test_runner_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    const desc = try describe(ctx, home, Zig.real_for_tests, Project.forTests(ctx.cwd, .c));
+
+    try testing.expectEqual(expected == .built, try context.fileExists(ctx, test_runner_path));
+    try testing.expectEqualStrings(name, desc.targets[0].name.slice(desc.string_bytes));
+}
+
+test "describe: only builds again when a file's content or the command changed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "name.h", .data = "#define NAME \"one\"\n" });
+
+    try expectDescribe(ctx, Home.for_tests, .built, "one");
+    try expectDescribe(ctx, Home.for_tests, .saved, "one");
+
+    // Another mtime, but the same content.
+    const mtime: std.Io.Timestamp = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s };
+    try tmp.dir.setTimestamps(testing.io, "name.h", .{ .modify_timestamp = .{ .new = mtime } });
+    try expectDescribe(ctx, Home.for_tests, .saved, "one");
+
+    // A header with the same size, then the script itself.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "name.h", .data = "#define NAME \"two\"\n" });
+    try expectDescribe(ctx, Home.for_tests, .built, "two");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script ++ "// edited\n" });
+    try expectDescribe(ctx, Home.for_tests, .built, "two");
+    try expectDescribe(ctx, Home.for_tests, .saved, "two");
+
+    // Another runtime folder, as after updating weld, changes the paths in the command.
+    const other_home: Home = .{ .dir = "other-home", .runtime_dir = "other-home/runtime" };
+    try expectDescribe(ctx, other_home, .built, "two");
+    try expectDescribe(ctx, other_home, .saved, "two");
+}
+
+test "describe: builds again when a saved file is missing or damaged" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "name.h", .data = "#define NAME \"one\"\n" });
+    try expectDescribe(ctx, Home.for_tests, .built, "one");
+
+    for ([_][]const u8{ test_description_path, test_manifest_path }) |path| {
+        try tmp.dir.deleteFile(testing.io, path);
+        try expectDescribe(ctx, Home.for_tests, .built, "one");
+
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "damaged" });
+        try expectDescribe(ctx, Home.for_tests, .built, "one");
+        try expectDescribe(ctx, Home.for_tests, .saved, "one");
+    }
+    // A damaged file isn't the user's problem, so nothing is printed.
+    try testing.expectEqualStrings("", output.written());
 }
