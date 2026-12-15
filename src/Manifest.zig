@@ -73,6 +73,51 @@ pub const Output = extern struct {
     files: List,
 };
 
+/// Collects the files weld builds from, to write them as a manifest.
+pub const Builder = struct {
+    table: serialize.StringTable = .{},
+    files: std.ArrayList(File) = .empty,
+    outputs: std.ArrayList(Output) = .empty,
+    /// Where each path is in `files`, so a file is stored only once.
+    positions: std.AutoHashMapUnmanaged(String, u32) = .empty,
+
+    /// Adds a file and returns its position in `files`. `path` is relative to `dir`.
+    pub fn addFile(builder: *Builder, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !u32 {
+        // The same path always gives the same String.
+        const string = try builder.table.addString(arena, path);
+        if (builder.positions.get(string)) |position| return position;
+
+        // stat first: if the file is edited before it's hashed, the old mtime won't match next
+        // time, so the file gets hashed again.
+        const stat = try dir.statFile(io, path, .{});
+        // Some file systems store times in steps of up to 2 seconds. A file this new could be
+        // edited again and keep the same mtime, so its mtime can't be trusted.
+        const age = stat.mtime.durationTo(std.Io.Clock.real.now(io));
+        const too_recent = age.nanoseconds < 2 * std.time.ns_per_s;
+        const hash = try hashFile(io, dir, path);
+
+        const position: u32 = @intCast(builder.files.items.len);
+        try builder.files.append(arena, .{
+            .size = stat.size,
+            // 0 means the file gets hashed again next time. Also for a date too far away for an i64.
+            .mtime = if (too_recent) 0 else std.math.cast(i64, stat.mtime.nanoseconds) orelse 0,
+            .hash = hash,
+            .path = string,
+        });
+        try builder.positions.put(arena, string, position);
+        return position;
+    }
+
+    /// Adds an output. `files` are the positions `addFile` returned for the files it was built from.
+    pub fn addOutput(builder: *Builder, arena: std.mem.Allocator, path: []const u8, inputs_hash: u64, files: []const u32) !void {
+        try builder.outputs.append(arena, .{
+            .inputs_hash = inputs_hash,
+            .path = try builder.table.addString(arena, path),
+            .files = try builder.table.addList(arena, files),
+        });
+    }
+};
+
 /// Hashes a file's content using XxHash3. Reads file in 16KB chunks.
 fn hashFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !u64 {
     const file = try dir.openFile(io, path, .{});
@@ -216,4 +261,72 @@ test "hashFile: a missing file is an error" {
     defer tmp.cleanup();
 
     try std.testing.expectError(error.FileNotFound, hashFile(std.testing.io, tmp.dir, "missing.h"));
+}
+
+test "addFile: the same path is stored once" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.c", .data = "int x = 1;" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "util.h", .data = "int y;" });
+
+    var builder: Builder = .{};
+    try std.testing.expectEqual(0, try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, "build.c"));
+    try std.testing.expectEqual(1, try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, "util.h"));
+    try std.testing.expectEqual(0, try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, "build.c"));
+    try std.testing.expectEqual(2, builder.files.items.len);
+}
+
+test "addFile: stores the file's size, mtime, hash and path" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.c", .data = "int x = 1;" });
+    // Last changed in 2001, so the mtime is old enough to be stored.
+    const mtime = 1_000_000_000 * std.time.ns_per_s;
+    try tmp.dir.setTimestamps(std.testing.io, "build.c", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = mtime } } });
+
+    var builder: Builder = .{};
+    _ = try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, "build.c");
+
+    const file = builder.files.items[0];
+    try std.testing.expectEqual(10, file.size);
+    try std.testing.expectEqual(mtime, file.mtime);
+    try std.testing.expectEqual(std.hash.XxHash3.hash(0, "int x = 1;"), file.hash);
+    try std.testing.expectEqualStrings("build.c", file.path.slice(builder.table.bytes.items));
+}
+
+test "addFile: a file changed just now gets mtime 0" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.c", .data = "int x = 1;" });
+
+    var builder: Builder = .{};
+    _ = try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, "build.c");
+
+    try std.testing.expectEqual(0, builder.files.items[0].mtime);
+}
+
+test "addOutput: stores each output's path, inputs hash and files" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Two object files that share a header, at position 2.
+    var builder: Builder = .{};
+    try builder.addOutput(arena.allocator(), "main.o", 5, &.{ 0, 2 });
+    try builder.addOutput(arena.allocator(), "util.o", 6, &.{ 1, 2 });
+
+    const main = builder.outputs.items[0];
+    try std.testing.expectEqualStrings("main.o", main.path.slice(builder.table.bytes.items));
+    try std.testing.expectEqual(5, main.inputs_hash);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, main.files.slice(builder.table.lists.items));
+
+    const util = builder.outputs.items[1];
+    try std.testing.expectEqualStrings("util.o", util.path.slice(builder.table.bytes.items));
+    try std.testing.expectEqual(6, util.inputs_hash);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, util.files.slice(builder.table.lists.items));
 }
