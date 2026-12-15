@@ -116,6 +116,21 @@ pub const Builder = struct {
             .files = try builder.table.addList(arena, files),
         });
     }
+
+    /// Writes everything added so far as a manifest, to `path` inside `dir`.
+    pub fn write(builder: *const Builder, io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+        const file = try dir.createFile(io, path, .{});
+        defer file.close(io);
+
+        // No buffer: serialize.write already writes everything in one call.
+        var file_writer = file.writer(io, &.{});
+        serialize.write(Manifest, &file_writer.interface, .{
+            .string_bytes = builder.table.bytes.items,
+            .lists = builder.table.lists.items,
+            .files = builder.files.items,
+            .outputs = builder.outputs.items,
+        }) catch return file_writer.err.?;
+    }
 };
 
 /// Hashes a file's content using XxHash3. Reads file in 16KB chunks.
@@ -329,4 +344,30 @@ test "addOutput: stores each output's path, inputs hash and files" {
     try std.testing.expectEqualStrings("util.o", util.path.slice(builder.table.bytes.items));
     try std.testing.expectEqual(6, util.inputs_hash);
     try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, util.files.slice(builder.table.lists.items));
+}
+
+test "write: read gives back what the builder collected" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.c", .data = "int x = 1;" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "util.h", .data = "int y;" });
+
+    var builder: Builder = .{};
+    const build_c = try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, "build.c");
+    const util_h = try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, "util.h");
+    try builder.addOutput(arena.allocator(), "build-runner", 5, &.{ build_c, util_h });
+    try builder.write(std.testing.io, tmp.dir, "manifest");
+
+    const file = try tmp.dir.openFile(std.testing.io, "manifest", .{});
+    defer file.close(std.testing.io);
+    var file_reader = file.reader(std.testing.io, &.{});
+    const manifest = try read(arena.allocator(), &file_reader.interface, try file_reader.getSize());
+
+    try std.testing.expectEqualSlices(File, builder.files.items, manifest.files);
+    const output = manifest.outputs[0];
+    try std.testing.expectEqualStrings("build-runner", output.path.slice(manifest.string_bytes));
+    try std.testing.expectEqual(5, output.inputs_hash);
+    try std.testing.expectEqualSlices(u32, &.{ build_c, util_h }, output.files.slice(manifest.lists));
 }
