@@ -50,6 +50,8 @@ const description_name = "description";
 // The headers the build script included, written by the compiler (-MMD) for the next run's
 // fingerprint. System and -isystem headers are left out: the Zig version and runtime hash cover them.
 const depfile_name = "build-runner.d";
+// Locked while weld writes the files above, so two welds in one project take turns.
+const lock_name = "lock";
 
 // What differs between a C and a C++ build script. init needs every language, so a new one
 // can't be forgotten.
@@ -61,6 +63,10 @@ const clang_drivers = std.EnumArray(Language, []const u8).init(.{ .c = "clang", 
 /// Runs the project's build script, compiled by `zig` against the runtime in `home`, and returns
 /// what it declared.
 pub fn describe(ctx: Context, home: Home, zig: Zig, project: Project) !Description {
+    const lock_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, lock_name });
+    const lock = try context.lockFile(ctx, project.dir, lock_path, "running the build script");
+    defer lock.close(ctx.io);
+
     try writeRuntime(ctx, home);
     try compileRunner(ctx, home, zig, project);
     try runRunner(ctx, project);
@@ -103,21 +109,25 @@ fn runtimePath(ctx: Context, home: Home, sub_path: []const u8) ![]const u8 {
     return std.fs.path.join(ctx.arena, &.{ home.runtime_dir, sub_path });
 }
 
+/// The command that compiles the build script into the build runner.
+fn runnerArgv(ctx: Context, home: Home, zig: Zig, project: Project) ![]const []const u8 {
+    const runner_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, runner_name });
+    const depfile_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, depfile_name });
+    const include_dir = try runtimePath(ctx, home, runtime_include_sub_path);
+    const lib_path = try runtimePath(ctx, home, runtime_lib_sub_path);
+    const lang = project.language;
+    // Copied into the arena, because the list itself lives on this function's stack.
+    return ctx.arena.dupe([]const u8, &.{ zig.exe, zig_drivers.get(lang), script_stds.get(lang), "-isystem", include_dir, script_names.get(lang), lib_path, "-o", runner_path, "-MMD", "-MF", depfile_path });
+}
+
 /// Compiles the project's build script and links it with the runtime (written by writeRuntime) into the build runner.
 /// Compiler errors are shown to the user unchanged.
 fn compileRunner(ctx: Context, home: Home, zig: Zig, project: Project) !void {
     // The compiler doesn't create the runner's folder itself.
     try project.dir.createDirPath(ctx.io, project.out_dir);
 
-    const runner_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, runner_name });
-    const depfile_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, depfile_name });
-    const include_dir = try runtimePath(ctx, home, runtime_include_sub_path);
-    const lib_path = try runtimePath(ctx, home, runtime_lib_sub_path);
-    const lang = project.language;
-    const argv: []const []const u8 = &.{ zig.exe, zig_drivers.get(lang), script_stds.get(lang), "-isystem", include_dir, script_names.get(lang), lib_path, "-o", runner_path, "-MMD", "-MF", depfile_path };
-
     const result = try std.process.run(ctx.arena, ctx.io, .{
-        .argv = argv,
+        .argv = try runnerArgv(ctx, home, zig, project),
         .cwd = context.childCwd(project.dir),
     });
 

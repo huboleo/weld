@@ -23,17 +23,25 @@ pub fn fileExists(ctx: Context, path: []const u8) !bool {
 }
 
 /// Takes an exclusive lock on `<path>.lock`, so only one weld at a time installs `path` (the
-/// pinned Zig, the runtime). Closing the returned file releases it; the OS also releases it when
-/// the process ends, even after a crash, so it can't get stuck. The caller checks for `path`
-/// again after locking: another weld may have installed it while this one waited.
+/// pinned Zig, the runtime). The caller checks for `path` again after locking: another weld may
+/// have installed it while this one waited.
 pub fn lockInstall(ctx: Context, path: []const u8, what: []const u8) !Io.File {
     const lock_path = try std.mem.concat(ctx.arena, u8, &.{ path, ".lock" });
-    if (std.fs.path.dirname(lock_path)) |parent| try ctx.cwd.createDirPath(ctx.io, parent);
-    const file = try ctx.cwd.createFile(ctx.io, lock_path, .{ .truncate = false });
+    const action_message = try std.mem.concat(ctx.arena, u8, &.{ "installing ", what });
+    return lockFile(ctx, ctx.cwd, lock_path, action_message);
+}
+
+/// Takes an exclusive lock on the file `path` inside `dir`, created if it doesn't exist. Closing
+/// the returned file releases it; the OS also releases it when the process ends, even after a
+/// crash, so it can't get stuck. If another weld holds it, weld prints "waiting for another weld
+/// to finish <action_message>..." and waits.
+pub fn lockFile(ctx: Context, dir: Io.Dir, path: []const u8, action_message: []const u8) !Io.File {
+    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(ctx.io, parent);
+    const file = try dir.createFile(ctx.io, path, .{ .truncate = false });
     errdefer file.close(ctx.io);
 
     if (!try file.tryLock(ctx.io, .exclusive)) {
-        try ctx.err.print("waiting for another weld to finish installing {s}...\n", .{what});
+        try ctx.err.print("waiting for another weld to finish {s}...\n", .{action_message});
         try file.lock(ctx.io, .exclusive);
     }
     return file;

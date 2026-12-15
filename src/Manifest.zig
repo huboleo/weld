@@ -172,6 +172,18 @@ pub const Builder = struct {
     }
 };
 
+/// Hashes a command, for an output's `inputs_hash`. Zig's version and the runtime's hash are part
+/// of the paths in weld's commands, so a change in either gives another hash too.
+pub fn hashCommand(argv: []const []const u8) u64 {
+    var hasher: std.hash.XxHash3 = .init(0);
+    for (argv) |arg| {
+        // The length first, so "ab" "c" and "a" "bc" give different hashes.
+        hasher.update(std.mem.asBytes(&arg.len));
+        hasher.update(arg);
+    }
+    return hasher.final();
+}
+
 /// Hashes a file's content using XxHash3. Reads file in 16KB chunks.
 fn hashFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !u64 {
     const file = try dir.openFile(io, path, .{});
@@ -315,6 +327,16 @@ test "hashFile: a missing file is an error" {
     defer tmp.cleanup();
 
     try std.testing.expectError(error.FileNotFound, hashFile(std.testing.io, tmp.dir, "missing.h"));
+}
+
+test "hashCommand: any difference gives another hash" {
+    const hash = hashCommand(&.{ "zig", "cc", "ab", "c" });
+    try std.testing.expectEqual(hash, hashCommand(&.{ "zig", "cc", "ab", "c" }));
+
+    try std.testing.expect(hash != hashCommand(&.{ "zig", "c++", "ab", "c" }));
+    try std.testing.expect(hash != hashCommand(&.{ "zig", "cc", "c", "ab" }));
+    // The same letters, split differently.
+    try std.testing.expect(hash != hashCommand(&.{ "zig", "cc", "a", "bc" }));
 }
 
 test "addFile: the same path is stored once" {
