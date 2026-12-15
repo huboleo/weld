@@ -73,6 +73,24 @@ pub const Output = extern struct {
     files: List,
 };
 
+/// Hashes a file's content using XxHash3. Reads file in 16KB chunks.
+fn hashFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !u64 {
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+
+    var buffer: [16 * 1024]u8 = undefined;
+    var file_reader = file.reader(io, &.{});
+    var hasher: std.hash.XxHash3 = .init(0);
+
+    while (true) {
+        const bytes_read = file_reader.interface.readSliceShort(&buffer) catch return file_reader.err.?;
+        hasher.update(buffer[0..bytes_read]);
+        if (bytes_read < buffer.len) {
+            return hasher.final();
+        }
+    }
+}
+
 /// A valid manifest for tests: build-runner, built from build.c and util.h.
 /// string_bytes: "build.c\0util.h\0build-runner\0" (28 bytes). lists: [2, 0, 1].
 const test_manifest: Manifest = .{
@@ -161,4 +179,41 @@ test "read: a manifest with a position outside its array is rejected" {
 
     var reader: std.Io.Reader = .fixed(writer.buffered());
     try std.testing.expectError(error.InvalidManifest, read(arena.allocator(), &reader, writer.buffered().len));
+}
+
+test "hashFile: gives the same hash as hashing all the bytes at once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Every chunk has different bytes, so a skipped or repeated chunk changes the hash.
+    const chunk_size = 16 * 1024;
+    var data: [2 * chunk_size + 1]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @truncate(i / chunk_size + i);
+
+    // Empty, less than a chunk, and sizes around the end of a chunk.
+    for ([_]usize{ 0, 5, chunk_size - 1, chunk_size, chunk_size + 1, 2 * chunk_size, data.len }) |size| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "file", .data = data[0..size] });
+
+        const expected = std.hash.XxHash3.hash(0, data[0..size]);
+        try std.testing.expectEqual(expected, try hashFile(std.testing.io, tmp.dir, "file"));
+    }
+}
+
+test "hashFile: only the content matters, not the name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.h", .data = "int x = 1;" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "same.h", .data = "int x = 1;" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "changed.h", .data = "int x = 2;" });
+
+    const hash = try hashFile(std.testing.io, tmp.dir, "a.h");
+    try std.testing.expectEqual(hash, try hashFile(std.testing.io, tmp.dir, "same.h"));
+    try std.testing.expect(hash != try hashFile(std.testing.io, tmp.dir, "changed.h"));
+}
+
+test "hashFile: a missing file is an error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try std.testing.expectError(error.FileNotFound, hashFile(std.testing.io, tmp.dir, "missing.h"));
 }
