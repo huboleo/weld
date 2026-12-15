@@ -52,21 +52,26 @@ pub fn check(manifest: Manifest) error{InvalidManifest}!void {
 }
 
 /// Finds the files that changed since the manifest was written: bit i is set if files[i] did.
-/// The files' paths are relative to `dir`.
-pub fn findChangedFiles(manifest: Manifest, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.DynamicBitSetUnmanaged {
+/// The files' paths are relative to `dir`. A file saved again with the same content gets its new
+/// mtime in `manifest.files`, so once that's written, the file doesn't have to be read again.
+pub fn findChangedFiles(manifest: *Manifest, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.DynamicBitSetUnmanaged {
     // Every file counts as changed until we know it's the same. A file that's missing or can't be
     // read stays changed: the rebuild will report what's wrong with it.
     var changed: std.DynamicBitSetUnmanaged = try .initFull(arena, manifest.files.len);
 
-    for (manifest.files, 0..) |file, i| {
+    const files = try arena.dupe(File, manifest.files);
+    manifest.files = files;
+    for (files, 0..) |*file, i| {
         const path = file.path.slice(manifest.string_bytes);
         const stat = dir.statFile(io, path, .{}) catch continue;
         if (stat.size != file.size) continue;
 
         // Only a file whose mtime doesn't match, or can't be trusted (0), has to be read.
         if (file.mtime == 0 or stat.mtime.nanoseconds != file.mtime) {
+            const mtime = mtimeToStore(io, stat.mtime);
             const hash = hashFile(io, dir, path) catch continue;
             if (hash != file.hash) continue;
+            file.mtime = mtime;
         }
 
         changed.unset(i);
@@ -88,6 +93,16 @@ pub fn isUpToDate(manifest: Manifest, path: []const u8, inputs_hash: u64, change
     }
     // Not in the manifest, so it was never built.
     return false;
+}
+
+/// Writes the manifest to `path` inside `dir`.
+pub fn write(manifest: Manifest, io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+    const file = try dir.createFile(io, path, .{});
+    defer file.close(io);
+
+    // No buffer: serialize.write already writes everything in one call.
+    var file_writer = file.writer(io, &.{});
+    serialize.write(Manifest, &file_writer.interface, manifest) catch return file_writer.err.?;
 }
 
 /// A file that some output was built from, as it looked last time.
@@ -129,17 +144,13 @@ pub const Builder = struct {
         // stat first: if the file is edited before it's hashed, the old mtime won't match next
         // time, so the file gets hashed again.
         const stat = try dir.statFile(io, path, .{});
-        // Some file systems store times in steps of up to 2 seconds. A file this new could be
-        // edited again and keep the same mtime, so its mtime can't be trusted.
-        const age = stat.mtime.durationTo(std.Io.Clock.real.now(io));
-        const too_recent = age.nanoseconds < 2 * std.time.ns_per_s;
+        const mtime = mtimeToStore(io, stat.mtime);
         const hash = try hashFile(io, dir, path);
 
         const position: u32 = @intCast(builder.files.items.len);
         try builder.files.append(arena, .{
             .size = stat.size,
-            // 0 means the file gets hashed again next time. Also for a date too far away for an i64.
-            .mtime = if (too_recent) 0 else std.math.cast(i64, stat.mtime.nanoseconds) orelse 0,
+            .mtime = mtime,
             .hash = hash,
             .path = string,
         });
@@ -158,19 +169,26 @@ pub const Builder = struct {
 
     /// Writes everything added so far as a manifest, to `path` inside `dir`.
     pub fn write(builder: *const Builder, io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
-        const file = try dir.createFile(io, path, .{});
-        defer file.close(io);
-
-        // No buffer: serialize.write already writes everything in one call.
-        var file_writer = file.writer(io, &.{});
-        serialize.write(Manifest, &file_writer.interface, .{
+        const manifest: Manifest = .{
             .string_bytes = builder.table.bytes.items,
             .lists = builder.table.lists.items,
             .files = builder.files.items,
             .outputs = builder.outputs.items,
-        }) catch return file_writer.err.?;
+        };
+        try manifest.write(io, dir, path);
     }
 };
+
+/// The mtime to store for a file, or 0 if it can't be trusted, so the file gets hashed again next
+/// time. Call it before hashing the file.
+fn mtimeToStore(io: std.Io, mtime: std.Io.Timestamp) i64 {
+    // Some file systems store times in steps of up to 2 seconds. A file this new could be
+    // edited again and keep the same mtime.
+    const age = mtime.durationTo(std.Io.Clock.real.now(io));
+    if (age.nanoseconds < 2 * std.time.ns_per_s) return 0;
+    // Also 0 for a date too far away for an i64.
+    return std.math.cast(i64, mtime.nanoseconds) orelse 0;
+}
 
 /// Hashes a command, for an output's `inputs_hash`. Zig's version and the runtime's hash are part
 /// of the paths in weld's commands, so a change in either gives another hash too.
@@ -456,7 +474,7 @@ test "findChangedFiles: only files with different content, or missing ones" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "longer.h", .data = "int x = 100;" });
     try tmp.dir.deleteFile(std.testing.io, "deleted.h");
 
-    const manifest: Manifest = .{
+    var manifest: Manifest = .{
         .string_bytes = builder.table.bytes.items,
         .lists = builder.table.lists.items,
         .files = builder.files.items,
@@ -478,7 +496,7 @@ test "findChangedFiles: a file with the same size and mtime isn't read" {
     try tmp.dir.setTimestamps(std.testing.io, "util.h", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = mtime } } });
 
     // The stored hash is wrong, so reading the file would mark it as changed.
-    const manifest: Manifest = .{
+    var manifest: Manifest = .{
         .string_bytes = "util.h\x00",
         .lists = &.{},
         .files = &.{.{ .size = 10, .mtime = mtime, .hash = 0, .path = @fromBackingInt(0) }},
@@ -486,6 +504,27 @@ test "findChangedFiles: a file with the same size and mtime isn't read" {
     };
     const changed = try manifest.findChangedFiles(arena.allocator(), std.testing.io, tmp.dir);
     try std.testing.expect(!changed.isSet(0));
+}
+
+test "findChangedFiles: a file saved again with the same content gets its new mtime" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const mtime = 1_000_000_000 * std.time.ns_per_s;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "util.h", .data = "int x = 1;" });
+    try tmp.dir.setTimestamps(std.testing.io, "util.h", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = mtime } } });
+
+    const hash = std.hash.XxHash3.hash(0, "int x = 1;");
+    var manifest: Manifest = .{
+        .string_bytes = "util.h\x00",
+        .lists = &.{},
+        .files = &.{.{ .size = 10, .mtime = 5, .hash = hash, .path = @fromBackingInt(0) }},
+        .outputs = &.{},
+    };
+    const changed = try manifest.findChangedFiles(arena.allocator(), std.testing.io, tmp.dir);
+    try std.testing.expect(!changed.isSet(0));
+    try std.testing.expectEqual(mtime, manifest.files[0].mtime);
 }
 
 test "isUpToDate: the same inputs hash and no changed files" {

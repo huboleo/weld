@@ -6,6 +6,7 @@ const serialize = @import("serialize");
 const Context = context.Context;
 const Description = description.Description;
 const Home = @import("Home.zig");
+const Manifest = @import("Manifest.zig");
 const Zig = @import("Zig.zig");
 const Project = @import("Project.zig");
 const Language = Project.Language;
@@ -50,6 +51,8 @@ const description_name = "description";
 // The headers the build script included, written by the compiler (-MMD) for the next run's
 // fingerprint. System and -isystem headers are left out: the Zig version and runtime hash cover them.
 const depfile_name = "build-runner.d";
+// What the build runner was built from, so the next run can tell whether anything changed.
+const manifest_name = "manifest";
 // Locked while weld writes the files above, so two welds in one project take turns.
 const lock_name = "lock";
 
@@ -61,16 +64,53 @@ const zig_drivers = std.EnumArray(Language, []const u8).init(.{ .c = "cc", .@"c+
 const clang_drivers = std.EnumArray(Language, []const u8).init(.{ .c = "clang", .@"c++" = "clang++" });
 
 /// Runs the project's build script, compiled by `zig` against the runtime in `home`, and returns
-/// what it declared.
+/// what it declared. If nothing changed since the last run, the saved description is returned.
 pub fn describe(ctx: Context, home: Home, zig: Zig, project: Project) !Description {
     const lock_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, lock_name });
     const lock = try context.lockFile(ctx, project.dir, lock_path, "running the build script");
     defer lock.close(ctx.io);
 
+    // Before the check below: clangd reads the runtime's headers, even when nothing is compiled.
     try writeRuntime(ctx, home);
+
+    const inputs_hash = Manifest.hashCommand(try runnerArgv(ctx, home, zig, project));
+    if (try savedDescription(ctx, project, inputs_hash)) |desc| return desc;
+
+    // The old manifest is deleted first and the new one written last, so a failed build leaves
+    // none, and the next run starts over.
+    const manifest_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, manifest_name });
+    project.dir.deleteFile(ctx.io, manifest_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+
+    const build_start = std.Io.Clock.real.now(ctx.io);
     try compileRunner(ctx, home, zig, project);
     try runRunner(ctx, project);
-    return readDescription(ctx, project);
+    const desc = try readDescription(ctx, project);
+
+    try writeManifest(ctx, project, inputs_hash, build_start);
+    return desc;
+}
+
+/// The description from the last run, or null if the build script has to run again: something
+/// changed, or a saved file is missing or damaged.
+fn savedDescription(ctx: Context, project: Project, inputs_hash: u64) !?Description {
+    var manifest = readSaved(Manifest, ctx, project, manifest_name) catch return null;
+    const old_files = manifest.files;
+
+    const runner_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, runner_name });
+    const changed = try manifest.findChangedFiles(ctx.arena, ctx.io, project.dir);
+    if (!manifest.isUpToDate(runner_path, inputs_hash, changed)) return null;
+
+    const desc = readSaved(Description, ctx, project, description_name) catch return null;
+
+    // Some files were saved again with the same content: store their new mtimes.
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(old_files), std.mem.sliceAsBytes(manifest.files))) {
+        const manifest_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, manifest_name });
+        try manifest.write(ctx.io, project.dir, manifest_path);
+    }
+    return desc;
 }
 
 /// Writes the embedded runtime into weld's home, read-only, where every project's build script
@@ -159,6 +199,29 @@ fn depfileInputs(arena: std.mem.Allocator, bytes: []const u8) ![]const []const u
     return inputs.items;
 }
 
+/// Writes the manifest after a successful build: the build runner, with the files from the depfile
+/// as they look now. `inputs_hash` is the hash of the command that compiled it. Nothing is written
+/// if a file changed after `build_start`: the runner may be built from its old content.
+fn writeManifest(ctx: Context, project: Project, inputs_hash: u64, build_start: std.Io.Timestamp) !void {
+    const runner_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, runner_name });
+    const depfile_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, depfile_name });
+    const manifest_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, manifest_name });
+
+    const depfile = try project.dir.readFileAlloc(ctx.io, depfile_path, ctx.arena, .unlimited);
+    const paths = try depfileInputs(ctx.arena, depfile);
+
+    var builder: Manifest.Builder = .{};
+    const files = try ctx.arena.alloc(u32, paths.len);
+    for (files, paths) |*file, path| {
+        file.* = try builder.addFile(ctx.arena, ctx.io, project.dir, path);
+        // After addFile, so an edit right before the file was hashed is noticed too.
+        const stat = try project.dir.statFile(ctx.io, path, .{});
+        if (stat.mtime.nanoseconds >= build_start.nanoseconds) return;
+    }
+    try builder.addOutput(ctx.arena, runner_path, inputs_hash, files);
+    try builder.write(ctx.io, project.dir, manifest_path);
+}
+
 /// The build script's command as clangd should see it: the same flags as in compileRunner,
 /// without the runtime library and the output, which only matter for linking.
 pub fn compileCommand(ctx: Context, home: Home, language: Language) ![]const []const u8 {
@@ -195,20 +258,28 @@ fn runRunner(ctx: Context, project: Project) !void {
 
 /// Reads back the description the build runner wrote.
 fn readDescription(ctx: Context, project: Project) !Description {
-    const description_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, description_name });
-    const file = try project.dir.openFile(ctx.io, description_path, .{});
+    return readSaved(Description, ctx, project, description_name) catch |err| switch (err) {
+        error.WrongFormat, error.WrongVersion, error.WrongSize, error.EndOfStream, error.InvalidDescription => {
+            const description_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, description_name });
+            try ctx.err.print("{s} isn't a description this weld can read ({t})\n", .{ description_path, err });
+            return error.AlreadyReported;
+        },
+        else => return err,
+    };
+}
+
+/// Reads and checks a file in out_dir. `T` is what it holds: Description or Manifest.
+fn readSaved(comptime T: type, ctx: Context, project: Project, name: []const u8) !T {
+    const path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, name });
+    const file = try project.dir.openFile(ctx.io, path, .{});
     defer file.close(ctx.io);
 
     // No buffer: `serialize.read` reads straight into the slices it allocates.
     var file_reader = file.reader(ctx.io, &.{});
     const size = try file_reader.getSize();
-    return Description.read(ctx.arena, &file_reader.interface, size) catch |err| switch (err) {
+    return T.read(ctx.arena, &file_reader.interface, size) catch |err| switch (err) {
         error.ReadFailed => return file_reader.err.?,
-        error.WrongFormat, error.WrongVersion, error.WrongSize, error.EndOfStream, error.InvalidDescription => {
-            try ctx.err.print("{s} isn't a description this weld can read ({t})\n", .{ description_path, err });
-            return error.AlreadyReported;
-        },
-        error.OutOfMemory => return error.OutOfMemory,
+        else => return err,
     };
 }
 
@@ -382,6 +453,42 @@ test "depfileInputs: a broken depfile is an error" {
 
     // A target without its `:`, e.g. from a write that was cut off.
     try testing.expectError(error.InvalidDepFile, depfileInputs(arena.allocator(), "build.o"));
+}
+
+test "writeManifest: the build runner with the files from its depfile" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var ctx = context.testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+
+    // The depfile is written by hand, so the test doesn't have to compile anything.
+    try tmp.dir.createDirPath(testing.io, "weld-out");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "int x = 1;" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "names.h", .data = "int y;" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_depfile_path, .data = "build.o: build.c names.h\n" });
+    const project = Project.forTests(tmp.dir, .c);
+
+    // A build that started before the files were saved: they changed during it.
+    try writeManifest(ctx, project, 5, .zero);
+    try testing.expect(!try context.fileExists(ctx, "weld-out/" ++ manifest_name));
+
+    try writeManifest(ctx, project, 5, std.Io.Clock.real.now(testing.io));
+    const manifest = try readSaved(Manifest, ctx, project, manifest_name);
+
+    try testing.expectEqual(2, manifest.files.len);
+    try testing.expectEqualStrings("build.c", manifest.files[0].path.slice(manifest.string_bytes));
+    try testing.expectEqualStrings("names.h", manifest.files[1].path.slice(manifest.string_bytes));
+
+    try testing.expectEqual(1, manifest.outputs.len);
+    const runner = manifest.outputs[0];
+    const runner_path = try std.fs.path.join(ctx.arena, &.{ "weld-out", runner_name });
+    try testing.expectEqualStrings(runner_path, runner.path.slice(manifest.string_bytes));
+    try testing.expectEqual(5, runner.inputs_hash);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, runner.files.slice(manifest.lists));
 }
 
 test "compileRunner: a script that doesn't compile shows the compiler's errors" {
@@ -753,6 +860,26 @@ test "describe: runs the build script and returns its targets" {
     try testing.expectEqualDeep(@as([]const TextTarget, &.{
         .{ .kind = .executable, .name = "WELD_NAME", .sources = &.{"src/"}, .c_standard = .gnu17, .cpp_standard = .@"c++23" },
     }), try description.toText(ctx.arena, desc));
+}
+
+test "describe: a build writes the manifest, and a failed one leaves none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    const project = Project.forTests(tmp.dir, .c);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
+    _ = try describe(ctx, Home.for_tests, Zig.real_for_tests, project);
+    try testing.expect(try context.fileExists(ctx, "weld-out/" ++ manifest_name));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "this isn't C" });
+    try testing.expectError(error.AlreadyReported, describe(ctx, Home.for_tests, Zig.real_for_tests, project));
+    try testing.expect(!try context.fileExists(ctx, "weld-out/" ++ manifest_name));
 }
 
 test "describe: runs a C++ build script and returns its targets" {
