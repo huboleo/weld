@@ -65,8 +65,8 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(runtime);
 
-    // weld never calls the runtime itself: it writes these two files to disk and
-    // links each project's build script against them into the build runner.
+    // weld never calls the runtime itself: it writes these files to disk and compiles each
+    // project's build script with them into the build runner.
     exe.root_module.addAnonymousImport("libweld_runtime.a", .{ .root_source_file = runtime.getEmittedBin() });
     exe.root_module.addAnonymousImport("weld/build.h", .{ .root_source_file = b.path("include/weld/build.h") });
     exe.root_module.addAnonymousImport("weld/build.hpp", .{ .root_source_file = b.path("include/weld/build.hpp") });

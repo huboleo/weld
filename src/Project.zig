@@ -29,11 +29,11 @@ pub fn find(ctx: Context) !Project {
         var dir = try ctx.cwd.openDir(ctx.io, root, .{});
         errdefer dir.close(ctx.io);
 
-        const has_manifest = try context.existsIn(ctx, dir, "weld.zon");
+        const has_weld_zon = try context.existsIn(ctx, dir, "weld.zon");
         const has_c = try context.existsIn(ctx, dir, "build.c");
         const has_cpp = try context.existsIn(ctx, dir, "build.cpp");
 
-        if (!has_manifest and !has_c and !has_cpp) {
+        if (!has_weld_zon and !has_c and !has_cpp) {
             const parent = std.fs.path.dirname(root) orelse {
                 try ctx.err.print("no weld.zon found in {s} or any parent folder\n", .{start});
                 return error.AlreadyReported;
@@ -51,7 +51,7 @@ pub fn find(ctx: Context) !Project {
 
         const script_name = if (has_c) "build.c" else "build.cpp";
 
-        if (!has_manifest) {
+        if (!has_weld_zon) {
             try ctx.err.print("{s} found in {s}, but no weld.zon\n", .{ script_name, root });
             return error.AlreadyReported;
         }
@@ -65,7 +65,7 @@ pub fn find(ctx: Context) !Project {
             .root = root,
             .dir = dir,
             .out_dir = try std.fs.path.join(ctx.arena, &.{ root, "weld-out" }),
-            .zig_release = try readManifest(ctx, dir),
+            .zig_release = try readWeldZon(ctx, dir),
             .language = if (has_c) .c else .@"c++",
         };
     }
@@ -81,15 +81,15 @@ pub fn forTests(dir: std.Io.Dir, language: Language) Project {
     return .{ .root = "project-root", .dir = dir, .out_dir = "weld-out", .zig_release = Zig.default_release, .language = language };
 }
 
-const Manifest = struct {
+const WeldZon = struct {
     zig: []const u8,
 };
 
-fn readManifest(ctx: Context, dir: std.Io.Dir) !Zig.Release {
+fn readWeldZon(ctx: Context, dir: std.Io.Dir) !Zig.Release {
     const source = try dir.readFileAllocOptions(ctx.io, "weld.zon", ctx.arena, .limited(64 * 1024), .of(u8), 0);
 
     var diagnostics: std.zon.parse.Diagnostics = undefined;
-    const manifest = std.zon.parse.fromSlice(Manifest, .{
+    const weld_zon = std.zon.parse.fromSlice(WeldZon, .{
         .gpa = ctx.arena,
         .arena = ctx.arena,
         .source = source,
@@ -102,8 +102,8 @@ fn readManifest(ctx: Context, dir: std.Io.Dir) !Zig.Release {
         else => return err,
     };
 
-    return Zig.findRelease(manifest.zig) orelse {
-        try ctx.err.print("weld.zon: Zig {s} isn't supported, weld supports {s}\n", .{ manifest.zig, Zig.supported_versions });
+    return Zig.findRelease(weld_zon.zig) orelse {
+        try ctx.err.print("weld.zon: Zig {s} isn't supported, weld supports {s}\n", .{ weld_zon.zig, Zig.supported_versions });
         return error.AlreadyReported;
     };
 }
@@ -111,7 +111,7 @@ fn readManifest(ctx: Context, dir: std.Io.Dir) !Zig.Release {
 const testing = std.testing;
 
 /// A valid weld.zon with weld's default Zig.
-const test_manifest = ".{ .zig = \"" ++ Zig.default_release.version ++ "\" }";
+const test_weld_zon = ".{ .zig = \"" ++ Zig.default_release.version ++ "\" }";
 
 test "find: weld.zon and build.c in the current folder" {
     var tmp = testing.tmpDir(.{});
@@ -122,7 +122,7 @@ test "find: weld.zon and build.c in the current folder" {
     defer arena.deinit();
     var ctx = context.testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_manifest });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
 
     const project = try find(ctx);
@@ -141,7 +141,7 @@ test "find: walks up from a subfolder to the root" {
     defer output.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_manifest });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
     // weld runs two folders below the root.
     var net = try tmp.dir.createDirPathOpen(testing.io, "src/net", .{});
@@ -166,7 +166,7 @@ test "find: a build script without weld.zon is an error, even with a weld.zon fu
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     // Another project around this one: it must not be picked.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_manifest });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
     var app = try tmp.dir.createDirPathOpen(testing.io, "app", .{});
     defer app.close(testing.io);
@@ -190,7 +190,7 @@ test "find: weld.zon without a build script is an error" {
     defer arena.deinit();
     var ctx = context.testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_manifest });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
 
     try testing.expectError(error.AlreadyReported, find(ctx));
 
@@ -208,7 +208,7 @@ test "find: both build scripts is an error" {
     defer arena.deinit();
     var ctx = context.testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_manifest });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
 
@@ -219,7 +219,7 @@ test "find: both build scripts is an error" {
     try testing.expectEqualStrings(expected, output.written());
 }
 
-test "readManifest: a version weld doesn't support is an error that lists the supported ones" {
+test "readWeldZon: a version weld doesn't support is an error that lists the supported ones" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -230,12 +230,12 @@ test "readManifest: a version weld doesn't support is an error that lists the su
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = ".{ .zig = \"0.0.0\" }" });
 
-    try testing.expectError(error.AlreadyReported, readManifest(ctx, tmp.dir));
+    try testing.expectError(error.AlreadyReported, readWeldZon(ctx, tmp.dir));
 
     try testing.expectEqualStrings("weld.zon: Zig 0.0.0 isn't supported, weld supports " ++ Zig.supported_versions ++ "\n", output.written());
 }
 
-test "readManifest: a weld.zon without .zig is an error with its line and column" {
+test "readWeldZon: a weld.zon without .zig is an error with its line and column" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var output: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -246,7 +246,7 @@ test "readManifest: a weld.zon without .zig is an error with its line and column
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = ".{}" });
 
-    try testing.expectError(error.AlreadyReported, readManifest(ctx, tmp.dir));
+    try testing.expectError(error.AlreadyReported, readWeldZon(ctx, tmp.dir));
 
     try testing.expectEqualStrings("weld.zon:1:2: error: missing required field zig\n", output.written());
 }
