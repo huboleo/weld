@@ -58,7 +58,6 @@ const lock_name = "lock";
 
 // What differs between a C and a C++ build script. init needs every language, so a new one
 // can't be forgotten.
-const script_names = std.EnumArray(Language, []const u8).init(.{ .c = "build.c", .@"c++" = "build.cpp" });
 const script_stds = std.EnumArray(Language, []const u8).init(.{ .c = "-std=gnu17", .@"c++" = "-std=c++23" });
 const zig_drivers = std.EnumArray(Language, []const u8).init(.{ .c = "cc", .@"c++" = "c++" });
 const clang_drivers = std.EnumArray(Language, []const u8).init(.{ .c = "clang", .@"c++" = "clang++" });
@@ -167,7 +166,7 @@ fn runnerArgv(ctx: Context, home: Home, zig: Zig, project: Project) ![]const []c
         script_stds.get(lang),
         "-isystem",
         include_dir,
-        script_names.get(lang),
+        Project.script_names.get(lang),
         lib_path,
         "-o",
         runner_path,
@@ -245,7 +244,7 @@ pub fn compileCommand(ctx: Context, home: Home, language: Language) ![]const []c
     const include_dir = try runtimePath(ctx, home, runtime_include_sub_path);
     // The list holds a runtime value, so it lives on this function's stack: it's copied into the
     // arena before it's returned.
-    return ctx.arena.dupe([]const u8, &.{ clang_drivers.get(language), script_stds.get(language), "-isystem", include_dir, "-c", script_names.get(language) });
+    return ctx.arena.dupe([]const u8, &.{ clang_drivers.get(language), script_stds.get(language), "-isystem", include_dir, "-c", Project.script_names.get(language) });
 }
 
 /// Runs the build runner in the project's root, which writes the description into out_dir.
@@ -1024,7 +1023,7 @@ fn expectEveryField(language: Language, script: []const u8) !void {
     defer output.deinit();
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = script_names.get(language), .data = script });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = Project.script_names.get(language), .data = script });
 
     const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, language));
 

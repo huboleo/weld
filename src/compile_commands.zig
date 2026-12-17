@@ -32,7 +32,7 @@ pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_
     // Every target's sources first, so a missing one is reported before anything is written.
     const all_sources = try ctx.arena.alloc(Sources, desc.targets.len);
     for (all_sources, desc.targets) |*sources, target| {
-        sources.* = try paths.expand(ctx, project.dir, try desc.strings(ctx.arena, target.sources));
+        sources.* = try paths.expand(ctx, project, try desc.strings(ctx.arena, target.sources));
     }
 
     var read_buffer: [64 * 1024]u8 = undefined;
@@ -46,10 +46,7 @@ pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_
     // The build script comes first, so clangd also knows how to read build.c or build.cpp.
     try json.write(Entry{
         .directory = project.root,
-        .file = switch (project.language) {
-            .c => "build.c",
-            .@"c++" => "build.cpp",
-        },
+        .file = Project.script_names.get(project.language),
         .arguments = try std.mem.concat(ctx.arena, []const u8, &.{
             try build_script.compileCommand(ctx, home, project.language),
             switch (project.language) {
@@ -367,7 +364,9 @@ test "write: a build.cpp gets clang++ and C++23" {
     ctx.arena = arena.allocator();
     try tmp.dir.createDirPath(testing.io, "weld-out");
 
-    try write(ctx, Home.for_tests, Project.forTests(tmp.dir, .@"c++"), try description.fromText(ctx.arena, &.{}, &.{}), test_zig_flags);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
+    const desc = try description.fromText(ctx.arena, &.{testTarget(&.{"."}, &.{})}, &.{});
+    try write(ctx, Home.for_tests, Project.forTests(tmp.dir, .@"c++"), desc, test_zig_flags);
 
     const json = try tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
     const entries = try std.json.parseFromSliceLeaky([]const Entry, ctx.arena, json, .{});

@@ -19,6 +19,7 @@ zig_release: Zig.Release,
 language: Language,
 
 pub const Language = enum { c, @"c++" };
+pub const script_names = std.EnumArray(Language, []const u8).init(.{ .c = "build.c", .@"c++" = "build.cpp" });
 
 /// Finds the project from ctx.cwd: walks up to the first folder with weld.zon, build.c or build.cpp.
 pub fn find(ctx: Context) !Project {

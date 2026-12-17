@@ -1,6 +1,7 @@
 const std = @import("std");
 const context = @import("context.zig");
 const Context = context.Context;
+const Project = @import("Project.zig");
 
 /// What a target's `sources` stand for, relative to the project root.
 pub const Sources = struct {
@@ -13,8 +14,10 @@ pub const Sources = struct {
 
 /// Finds the source files that `paths` stand for: a file stands for itself, a directory for
 /// every source under it, recursively. A path starting with `!` is left out of the directories,
-/// but a file named on its own is always kept. `paths` are relative to `dir`, the project's root.
-pub fn expand(ctx: Context, dir: std.Io.Dir, paths: []const []const u8) !Sources {
+/// but a file named on its own is always kept. Paths are relative to the project root.
+pub fn expand(ctx: Context, project: Project, paths: []const []const u8) !Sources {
+    const dir = project.dir;
+    const skip_at_root = [_][]const u8{ Project.script_names.get(project.language), "weld-out", ".git" };
     var files: std.ArrayList([]const u8) = .empty;
     var directories: std.ArrayList([]const u8) = .empty;
     var excluded: std.ArrayList([]const u8) = .empty;
@@ -46,7 +49,9 @@ pub fn expand(ctx: Context, dir: std.Io.Dir, paths: []const []const u8) !Sources
 
         if (stat.kind == .directory) {
             const directory = try std.fs.path.resolveAlloc(ctx.arena, &.{path});
-            if (!contains(directories.items, directory)) try directories.append(ctx.arena, directory);
+            if (contains(directories.items, directory)) continue;
+            try directories.append(ctx.arena, directory);
+            const at_root = std.mem.eql(u8, directory, ".") or std.mem.eql(u8, directory, project.root);
 
             var sub_dir = try dir.openDir(ctx.io, path, .{ .iterate = true });
             defer sub_dir.close(ctx.io);
@@ -55,6 +60,8 @@ pub fn expand(ctx: Context, dir: std.Io.Dir, paths: []const []const u8) !Sources
             defer walker.deinit();
 
             while (try walker.next(ctx.io)) |entry| {
+                // Match the whole path so src/build.c and src/weld-out stay visible.
+                if (at_root and contains(&skip_at_root, entry.path)) continue;
                 switch (entry.kind) {
                     .directory => {
                         const dir_path = try std.fs.path.resolveAlloc(ctx.arena, &.{ path, entry.path });
@@ -203,9 +210,42 @@ test "expand: a directory gives every source under it, sorted" {
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{ "src/net/http.cpp", "src/net/http.h", "src/main.c", "src/README", "other.c" });
 
-    const sources = try expand(ctx, tmp.dir, &.{"src/"});
+    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{"src/"});
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
+}
+
+test "expand: scanning the root skips only the project's own build script, output and Git directory" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var ctx = testContext(tmp.dir, &output.writer);
+    ctx.arena = arena.allocator();
+    const project = Project.forTests(tmp.dir, .c);
+
+    const sep = std.fs.path.sep_str;
+    const expected: []const []const u8 = &.{
+        "main.c",
+        "src" ++ sep ++ ".git" ++ sep ++ "nested.c",
+        "src" ++ sep ++ "build.c",
+        "src" ++ sep ++ "util.c",
+        "src" ++ sep ++ "weld-out" ++ sep ++ "nested.c",
+        "weld-output" ++ sep ++ "other.c",
+    };
+    try createFiles(tmp.dir, expected);
+    try createFiles(tmp.dir, &.{ "build.c", "weld-out/generated.c", ".git/internal.c" });
+
+    for ([_][]const u8{ ".", "./", "src/.." }) |root| {
+        const sources = try expand(ctx, project, &.{root});
+        try testing.expectEqualDeep(expected, sources.files);
+        try testing.expectEqualDeep(@as([]const []const u8, &.{"."}), sources.directories);
+    }
+
+    const explicit = try expand(ctx, project, &.{ ".", "build.c", "!main.c", "!src", "!weld-output" });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"build.c"}), explicit.files);
 }
 
 test "expand: a file gives itself" {
@@ -219,7 +259,7 @@ test "expand: a file gives itself" {
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
 
-    const sources = try expand(ctx, tmp.dir, &.{"src/main.c"});
+    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{"src/main.c"});
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{main_c}), sources.files);
     try testing.expectEqual(0, sources.directories.len); // only directory entries give -iquote
@@ -236,7 +276,7 @@ test "expand: a file found several times is returned once" {
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
 
-    const sources = try expand(ctx, tmp.dir, &.{ "src/", "src", "./src", "src//net/", "src/main.c", "./src/main.c" });
+    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "src/", "src", "./src", "src//net/", "src/main.c", "./src/main.c" });
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
 }
@@ -252,7 +292,7 @@ test "expand: each directory is returned once, in the order of sources" {
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{ "src/net/http.cpp", "lib/util.c" });
 
-    const sources = try expand(ctx, tmp.dir, &.{ "src/net/", "src/", "./src", "lib", "lib/util.c" });
+    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "src/net/", "src/", "./src", "lib", "lib/util.c" });
 
     const src_net = "src" ++ std.fs.path.sep_str ++ "net";
     try testing.expectEqualDeep(@as([]const []const u8, &.{ src_net, "src", "lib" }), sources.directories);
@@ -269,7 +309,7 @@ test "expand: a directory without sources gives nothing" {
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{"include/app.h"});
 
-    const sources = try expand(ctx, tmp.dir, &.{"include/"});
+    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{"include/"});
 
     try testing.expectEqual(0, sources.files.len);
 }
@@ -284,7 +324,7 @@ test "expand: a missing path is reported" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
 
-    try testing.expectError(error.AlreadyReported, expand(ctx, tmp.dir, &.{"src/"}));
+    try testing.expectError(error.AlreadyReported, expand(ctx, Project.forTests(tmp.dir, .c), &.{"src/"}));
     try testing.expectEqualStrings("source 'src/' not found\n", output.written());
 }
 
@@ -299,7 +339,7 @@ test "expand: a named file that isn't a source is reported" {
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{"notes.txt"});
 
-    try testing.expectError(error.AlreadyReported, expand(ctx, tmp.dir, &.{"notes.txt"}));
+    try testing.expectError(error.AlreadyReported, expand(ctx, Project.forTests(tmp.dir, .c), &.{"notes.txt"}));
     try testing.expectEqualStrings("source 'notes.txt' has an unsupported file type\n", output.written());
 }
 
@@ -314,7 +354,7 @@ test "expand: an excluded directory and an excluded file are left out" {
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp", "src/experimental/new.c", "src/old.c" });
 
-    const sources = try expand(ctx, tmp.dir, &.{ "src/", "!src/experimental/", "!src/old.c" });
+    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "src/", "!src/experimental/", "!src/old.c" });
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
 }
@@ -330,7 +370,7 @@ test "expand: an exclude matches however the path is written" {
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
 
-    const sources = try expand(ctx, tmp.dir, &.{ "./src", "!src//net/" });
+    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "./src", "!src//net/" });
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{main_c}), sources.files);
 }
@@ -346,7 +386,7 @@ test "expand: a missing exclude is reported" {
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{"src/main.c"});
 
-    try testing.expectError(error.AlreadyReported, expand(ctx, tmp.dir, &.{ "src/", "!src/exprimental/" }));
+    try testing.expectError(error.AlreadyReported, expand(ctx, Project.forTests(tmp.dir, .c), &.{ "src/", "!src/exprimental/" }));
     try testing.expectEqualStrings("exclude 'src/exprimental/' not found\n", output.written());
 }
 
@@ -361,7 +401,7 @@ test "expand: a file or directory named on its own is kept, whatever the order" 
     ctx.arena = arena.allocator();
     try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp", "src/other.c" });
 
-    const sources = try expand(ctx, tmp.dir, &.{ "!src/", "src/main.c", "!src/net/", "src/net/" });
+    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "!src/", "src/main.c", "!src/net/", "src/net/" });
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
 }
