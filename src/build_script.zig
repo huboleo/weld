@@ -76,13 +76,14 @@ pub fn describe(ctx: Context, home: Home, zig: Zig, project: Project) !Descripti
     const inputs_hash = Manifest.hashCommand(try runnerArgv(ctx, home, zig, project));
     if (try savedDescription(ctx, project, inputs_hash)) |desc| return desc;
 
-    // The old manifest is deleted first and the new one written last, so a failed build leaves
-    // none, and the next run starts over.
-    const manifest_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, manifest_name });
-    project.dir.deleteFile(ctx.io, manifest_path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
+    // Invalidate the cache first. A script can exit successfully without writing a description.
+    for ([_][]const u8{ manifest_name, description_name }) |name| {
+        const path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, name });
+        project.dir.deleteFile(ctx.io, path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
 
     const build_start = std.Io.Clock.real.now(ctx.io);
     try compileRunner(ctx, home, zig, project);
@@ -259,6 +260,10 @@ fn runRunner(ctx: Context, project: Project) !void {
 /// Reads back the description the build runner wrote.
 fn readDescription(ctx: Context, project: Project) !Description {
     return readSaved(Description, ctx, project, description_name) catch |err| switch (err) {
+        error.FileNotFound => {
+            try ctx.err.writeAll("the build script finished without writing a description\n");
+            return error.AlreadyReported;
+        },
         error.WrongFormat, error.WrongVersion, error.WrongSize, error.EndOfStream, error.InvalidDescription => {
             const description_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, description_name });
             try ctx.err.print("{s} isn't a description this weld can read ({t})\n", .{ description_path, err });
@@ -876,11 +881,27 @@ test "describe: a build writes the manifest, and a failed one leaves none" {
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
     _ = try describe(ctx, Home.for_tests, Zig.real_for_tests, project);
-    try testing.expect(try context.fileExists(ctx, "weld-out/" ++ manifest_name));
+    try testing.expect(try context.fileExists(ctx, test_manifest_path));
+    try testing.expect(try context.fileExists(ctx, test_description_path));
+
+    const early_exit =
+        \\#include <weld/build.h>
+        \\#include <stdlib.h>
+        \\void build(weld_build *b) { (void)b; exit(0); }
+    ;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = early_exit });
+    try testing.expectError(error.AlreadyReported, describe(ctx, Home.for_tests, Zig.real_for_tests, project));
+    try testing.expect(std.mem.indexOf(u8, output.written(), "finished without writing a description") != null);
+    try testing.expect(!try context.fileExists(ctx, test_manifest_path));
+    try testing.expect(!try context.fileExists(ctx, test_description_path));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
+    try expectDescribe(ctx, Home.for_tests, .built, "WELD_NAME");
+    try testing.expect(try context.fileExists(ctx, test_manifest_path));
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "this isn't C" });
     try testing.expectError(error.AlreadyReported, describe(ctx, Home.for_tests, Zig.real_for_tests, project));
-    try testing.expect(!try context.fileExists(ctx, "weld-out/" ++ manifest_name));
+    try testing.expect(!try context.fileExists(ctx, test_manifest_path));
 }
 
 test "describe: runs a C++ build script and returns its targets" {
