@@ -73,7 +73,8 @@ pub fn describe(ctx: Context, home: Home, zig: Zig, project: Project) !Descripti
     // Before the check below: clangd reads the runtime's headers, even when nothing is compiled.
     try ensureRuntimeIsInstalled(ctx, home);
 
-    const inputs_hash = Manifest.hashCommand(try runnerArgv(ctx, home, zig, project));
+    const argv = try runnerArgv(ctx, home, zig, project);
+    const inputs_hash = Manifest.hashCommand(argv);
     if (try savedDescription(ctx, project, inputs_hash)) |desc| return desc;
 
     // Invalidate the cache first. A script can exit successfully without writing a description.
@@ -86,7 +87,7 @@ pub fn describe(ctx: Context, home: Home, zig: Zig, project: Project) !Descripti
     }
 
     const build_start = std.Io.Clock.real.now(ctx.io);
-    try compileRunner(ctx, home, zig, project);
+    try compileRunner(ctx, project, argv);
     try runRunner(ctx, project);
     const desc = try readDescription(ctx, project);
 
@@ -158,17 +159,32 @@ fn runnerArgv(ctx: Context, home: Home, zig: Zig, project: Project) ![]const []c
     const lib_path = try runtimePath(ctx, home, runtime_lib_sub_path);
     const lang = project.language;
     // Copied into the arena, because the list itself lives on this function's stack.
-    return ctx.arena.dupe([]const u8, &.{ zig.exe, zig_drivers.get(lang), script_stds.get(lang), "-isystem", include_dir, script_names.get(lang), lib_path, "-o", runner_path, "-MMD", "-MF", depfile_path });
+    return ctx.arena.dupe([]const u8, &.{
+        zig.exe,
+        zig_drivers.get(lang),
+        "-target",
+        Zig.host_target,
+        script_stds.get(lang),
+        "-isystem",
+        include_dir,
+        script_names.get(lang),
+        lib_path,
+        "-o",
+        runner_path,
+        "-MMD",
+        "-MF",
+        depfile_path,
+    });
 }
 
 /// Compiles the project's build script and links it with the runtime (written by ensureRuntimeIsInstalled) into the build runner.
 /// Compiler errors are shown to the user unchanged.
-fn compileRunner(ctx: Context, home: Home, zig: Zig, project: Project) !void {
+fn compileRunner(ctx: Context, project: Project, argv: []const []const u8) !void {
     // The compiler doesn't create the runner's folder itself.
     try project.dir.createDirPath(ctx.io, project.out_dir);
 
     const result = try std.process.run(ctx.arena, ctx.io, .{
-        .argv = try runnerArgv(ctx, home, zig, project),
+        .argv = argv,
         .cwd = context.childCwd(project.dir),
     });
 
@@ -341,6 +357,22 @@ test "ensureRuntimeIsInstalled: an existing runtime folder is left as it is" {
     try testing.expect(!try context.fileExists(ctx, try runtimePath(ctx, Home.for_tests, runtime_lib_sub_path)));
 }
 
+fn compileTestRunner(ctx: Context, language: Language) !void {
+    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
+    const project = Project.forTests(ctx.cwd, language);
+    const argv = try runnerArgv(ctx, Home.for_tests, Zig.real_for_tests, project);
+
+    var targets: usize = 0;
+    for (argv, 0..) |arg, i| {
+        if (!std.mem.eql(u8, arg, "-target")) continue;
+        try testing.expectEqualStrings(Zig.host_target, argv[i + 1]);
+        targets += 1;
+    }
+    try testing.expectEqual(1, targets);
+
+    try compileRunner(ctx, project, argv);
+}
+
 test "compileRunner: links a build script with the runtime" {
     // std.process.run allocates the child's output from ctx.arena, so the
     // tests give it a real arena instead of the leak-checking allocator.
@@ -354,9 +386,8 @@ test "compileRunner: links a build script with the runtime" {
     ctx.arena = arena.allocator();
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
-    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
-    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c));
+    try compileTestRunner(ctx, .c);
 
     try testing.expect(try context.fileExists(ctx, test_runner_path));
 }
@@ -380,9 +411,8 @@ test "compileRunner: the depfile lists the project's headers, not weld's" {
         \\void build(weld_build* b) { (void)b; }
         ,
     });
-    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
-    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c));
+    try compileTestRunner(ctx, .c);
 
     const depfile = try tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
     try testing.expect(std.mem.indexOf(u8, depfile, "shared/names.h") != null);
@@ -410,9 +440,8 @@ test "compileRunner: a C++ depfile lists build.cpp's headers" {
         \\void build(weld::Build&) {}
         ,
     });
-    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
-    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++"));
+    try compileTestRunner(ctx, .@"c++");
 
     // Two sources in one command would race for the one depfile, so build.cpp must be the only one.
     const depfile = try tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
@@ -511,9 +540,8 @@ test "compileRunner: a script that doesn't compile shows the compiler's errors" 
     ctx.arena = arena.allocator();
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "void build(weld_build* b) { oops }" });
-    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
-    try testing.expectError(error.AlreadyReported, compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c)));
+    try testing.expectError(error.AlreadyReported, compileTestRunner(ctx, .c));
     try testing.expect(std.mem.indexOf(u8, output.written(), "error:") != null);
 }
 
@@ -534,9 +562,8 @@ test "compileRunner: compiles build.cpp as C++23" {
         \\void build(weld::Build&) {}
         ,
     });
-    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
-    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++"));
+    try compileTestRunner(ctx, .@"c++");
 
     try testing.expect(try context.fileExists(ctx, test_runner_path));
 }
@@ -551,17 +578,15 @@ test "compileRunner: a C++ script that doesn't compile shows the compiler's erro
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "void build(weld::Build& b) { oops }" });
-    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
-    try testing.expectError(error.AlreadyReported, compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++")));
+    try testing.expectError(error.AlreadyReported, compileTestRunner(ctx, .@"c++"));
     try testing.expect(std.mem.indexOf(u8, output.written(), "error:") != null);
 }
 
 /// Writes `script` as build.c and compiles it into the build runner.
 fn prepareRunner(ctx: Context, script: []const u8) !void {
     try ctx.cwd.writeFile(ctx.io, .{ .sub_path = "build.c", .data = script });
-    try ensureRuntimeIsInstalled(ctx, Home.for_tests);
-    try compileRunner(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(ctx.cwd, .c));
+    try compileTestRunner(ctx, .c);
 }
 
 test "runRunner: a working script writes the description" {

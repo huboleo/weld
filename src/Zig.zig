@@ -43,6 +43,9 @@ const releases_file: ReleasesFile = @import("zig-releases.zon");
 /// The platform weld is compiled for, named like in zig-releases.zon, e.g. "aarch64-macos".
 const platform = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag);
 
+/// The target for the build runner and clangd's host flags, e.g. "aarch64-macos-none".
+pub const host_target = platform ++ "-" ++ @tagName(builtin.abi);
+
 /// The release weld installs when a project doesn't choose one.
 pub const default_release: Release = findRelease(releases_file.default).?;
 

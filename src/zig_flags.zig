@@ -3,16 +3,12 @@
 //! come from a dry run (`-###`), which prints the clang command Zig would run.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const context = @import("context.zig");
 const Context = context.Context;
 const Home = @import("Home.zig");
 const Zig = @import("Zig.zig");
 const Project = @import("Project.zig");
 const Language = Project.Language;
-
-/// The machine weld runs on, in Zig's target syntax, e.g. "aarch64-macos-none".
-const host_target = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.abi);
 
 /// Where the dry run happens, inside weld's home, next to the cache. It leaves an empty .o in its
 /// working directory, so it runs in a folder of its own, which is deleted afterwards.
@@ -59,7 +55,7 @@ pub fn get(ctx: Context, home: Home, zig: Zig) !Flags {
         .cpp_files = try dryRun(ctx, home, zig, .@"c++"),
     };
 
-    const cache: Cache = .{ .zig_version = zig.release.version, .lib_dir = zig.lib_dir, .target = host_target, .flags = flags };
+    const cache: Cache = .{ .zig_version = zig.release.version, .lib_dir = zig.lib_dir, .target = Zig.host_target, .flags = flags };
     const json = try std.json.Stringify.valueAlloc(ctx.arena, cache, .{ .whitespace = .indent_2 });
     try ctx.cwd.writeFile(ctx.io, .{ .sub_path = cache_path, .data = json });
 
@@ -81,7 +77,7 @@ fn readCache(ctx: Context, home: Home, zig: Zig) !?Flags {
 
     if (std.mem.eql(u8, cache.zig_version, zig.release.version) and
         std.mem.eql(u8, cache.lib_dir, zig.lib_dir) and
-        std.mem.eql(u8, cache.target, host_target))
+        std.mem.eql(u8, cache.target, Zig.host_target))
     {
         return cache.flags;
     }
@@ -107,8 +103,8 @@ fn dryRun(ctx: Context, home: Home, zig: Zig, language: Language) ![]const []con
     try dir.writeFile(ctx.io, .{ .sub_path = probe, .data = "" });
 
     const argv: []const []const u8 = switch (language) {
-        .c => &.{ zig.exe, "cc", "-target", host_target, "-###", "-c", "probe.c" },
-        .@"c++" => &.{ zig.exe, "c++", "-target", host_target, "-###", "-c", "probe.cpp" },
+        .c => &.{ zig.exe, "cc", "-target", Zig.host_target, "-###", "-c", "probe.c" },
+        .@"c++" => &.{ zig.exe, "c++", "-target", Zig.host_target, "-###", "-c", "probe.cpp" },
     };
     const result = try std.process.run(ctx.arena, ctx.io, .{ .argv = argv, .cwd = .{ .dir = dir } });
     if (!result.term.success()) {
@@ -328,7 +324,7 @@ fn writeTestCache(ctx: Context, lib_dir: []const u8) !void {
     const cache: Cache = .{
         .zig_version = Zig.default_release.version,
         .lib_dir = lib_dir,
-        .target = host_target,
+        .target = Zig.host_target,
         .flags = .{ .c_files = &.{"--cached-c"}, .cpp_files = &.{"--cached-cpp"} },
     };
     try ctx.cwd.createDirPath(ctx.io, Home.for_tests.dir);
