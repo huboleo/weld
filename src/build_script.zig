@@ -106,7 +106,7 @@ fn savedDescription(ctx: Context, project: Project, inputs_hash: u64) !?Descript
 
     const desc = readSaved(Description, ctx, project, description_name) catch return null;
 
-    // Some files were saved again with the same content: store their new mtimes.
+    // Some files were saved again with the same content: store their new timestamps.
     if (!std.mem.eql(u8, std.mem.sliceAsBytes(old_files), std.mem.sliceAsBytes(manifest.files))) {
         const manifest_path = try std.fs.path.join(ctx.arena, &.{ project.out_dir, manifest_name });
         try manifest.write(ctx.io, project.dir, manifest_path);
@@ -217,7 +217,7 @@ fn writeManifest(ctx: Context, project: Project, inputs_hash: u64, build_start: 
         file.* = try builder.addFile(ctx.arena, ctx.io, project.dir, path);
         // After addFile, so an edit right before the file was hashed is noticed too.
         const stat = try project.dir.statFile(ctx.io, path, .{});
-        if (stat.mtime.nanoseconds >= build_start.nanoseconds) return;
+        if (Manifest.changeTime(stat).nanoseconds >= build_start.nanoseconds) return;
     }
     try builder.addOutput(ctx.arena, runner_path, inputs_hash, files);
     try builder.write(ctx.io, project.dir, manifest_path);
@@ -475,14 +475,17 @@ test "writeManifest: the build runner with the files from its depfile" {
     try tmp.dir.createDirPath(testing.io, "weld-out");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "int x = 1;" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "names.h", .data = "int y;" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_depfile_path, .data = "build.o: build.c names.h\n" });
     const project = Project.forTests(tmp.dir, .c);
 
-    // A build that started before the files were saved: they changed during it.
-    try writeManifest(ctx, project, 5, .zero);
-    try testing.expect(!try context.fileExists(ctx, "weld-out/" ++ manifest_name));
+    // The header changed during the build but kept an older mtime.
+    const old: std.Io.Timestamp = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s);
+    try tmp.dir.setTimestamps(testing.io, "names.h", .{ .modify_timestamp = .{ .new = old } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_depfile_path, .data = "build.o: names.h\n" });
+    try writeManifest(ctx, project, 5, old.addDuration(.fromSeconds(1)));
+    try testing.expect(!try context.fileExists(ctx, test_manifest_path));
 
-    try writeManifest(ctx, project, 5, std.Io.Clock.real.now(testing.io));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_depfile_path, .data = "build.o: build.c names.h\n" });
+    try writeManifest(ctx, project, 5, std.Io.Clock.real.now(testing.io).addDuration(.fromSeconds(1)));
     const manifest = try readSaved(Manifest, ctx, project, manifest_name);
 
     try testing.expectEqual(2, manifest.files.len);

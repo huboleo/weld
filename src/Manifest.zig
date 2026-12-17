@@ -53,7 +53,7 @@ pub fn check(manifest: Manifest) error{InvalidManifest}!void {
 
 /// Finds the files that changed since the manifest was written: bit i is set if files[i] did.
 /// The files' paths are relative to `dir`. A file saved again with the same content gets its new
-/// mtime in `manifest.files`, so once that's written, the file doesn't have to be read again.
+/// timestamp in `manifest.files`, so once that's written, the file doesn't have to be read again.
 pub fn findChangedFiles(manifest: *Manifest, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.DynamicBitSetUnmanaged {
     // Every file counts as changed until we know it's the same. A file that's missing or can't be
     // read stays changed: the rebuild will report what's wrong with it.
@@ -66,12 +66,13 @@ pub fn findChangedFiles(manifest: *Manifest, arena: std.mem.Allocator, io: std.I
         const stat = dir.statFile(io, path, .{}) catch continue;
         if (stat.size != file.size) continue;
 
-        // Only a file whose mtime doesn't match, or can't be trusted (0), has to be read.
-        if (file.mtime == 0 or stat.mtime.nanoseconds != file.mtime) {
-            const mtime = mtimeToStore(io, stat.mtime);
+        // Only a file whose timestamp doesn't match, or can't be trusted (0), has to be read.
+        const timestamp = changeTime(stat);
+        if (file.timestamp == 0 or timestamp.nanoseconds != file.timestamp) {
+            const stored = timestampToStore(io, timestamp);
             const hash = hashFile(io, dir, path) catch continue;
             if (hash != file.hash) continue;
-            file.mtime = mtime;
+            file.timestamp = stored;
         }
 
         changed.unset(i);
@@ -110,7 +111,7 @@ pub const File = extern struct {
     size: u64,
     /// When the file was last changed, in nanoseconds. If it changed right before the manifest
     /// was written, we can't trust it, so we store 0 and the file gets hashed again next time.
-    mtime: i64,
+    timestamp: i64,
     /// Hash of the file's content.
     hash: u64,
     path: String,
@@ -141,16 +142,16 @@ pub const Builder = struct {
         const string = try builder.table.addString(arena, path);
         if (builder.positions.get(string)) |position| return position;
 
-        // stat first: if the file is edited before it's hashed, the old mtime won't match next
-        // time, so the file gets hashed again.
+        // stat first: if the file is edited before it's hashed, the old timestamp
+        // makes weld hash it again next time.
         const stat = try dir.statFile(io, path, .{});
-        const mtime = mtimeToStore(io, stat.mtime);
+        const timestamp = timestampToStore(io, changeTime(stat));
         const hash = try hashFile(io, dir, path);
 
         const position: u32 = @intCast(builder.files.items.len);
         try builder.files.append(arena, .{
             .size = stat.size,
-            .mtime = mtime,
+            .timestamp = timestamp,
             .hash = hash,
             .path = string,
         });
@@ -179,15 +180,20 @@ pub const Builder = struct {
     }
 };
 
-/// The mtime to store for a file, or 0 if it can't be trusted, so the file gets hashed again next
-/// time. Call it before hashing the file.
-fn mtimeToStore(io: std.Io, mtime: std.Io.Timestamp) i64 {
+/// Replacing a file can preserve its mtime. Coarse timestamps can still hide quick edits.
+pub fn changeTime(stat: std.Io.File.Stat) std.Io.Timestamp {
+    return .fromNanoseconds(@max(stat.mtime.nanoseconds, stat.ctime.nanoseconds));
+}
+
+/// Store 0 for an unreliable timestamp so the file is hashed again next time.
+/// Call this before hashing the file.
+fn timestampToStore(io: std.Io, timestamp: std.Io.Timestamp) i64 {
     // Some file systems store times in steps of up to 2 seconds. A file this new could be
-    // edited again and keep the same mtime.
-    const age = mtime.durationTo(std.Io.Clock.real.now(io));
+    // edited again and keep the same timestamp.
+    const age = timestamp.durationTo(std.Io.Clock.real.now(io));
     if (age.nanoseconds < 2 * std.time.ns_per_s) return 0;
     // Also 0 for a date too far away for an i64.
-    return std.math.cast(i64, mtime.nanoseconds) orelse 0;
+    return std.math.cast(i64, timestamp.nanoseconds) orelse 0;
 }
 
 /// Hashes a command, for an output's `inputs_hash`. Zig's version and the runtime's hash are part
@@ -226,8 +232,8 @@ const test_manifest: Manifest = .{
     .string_bytes = "build.c\x00util.h\x00build-runner\x00",
     .lists = &.{ 2, 0, 1 },
     .files = &.{
-        .{ .size = 812, .mtime = 1, .hash = 2, .path = @fromBackingInt(0) },
-        .{ .size = 230, .mtime = 3, .hash = 4, .path = @fromBackingInt(8) },
+        .{ .size = 812, .timestamp = 1, .hash = 2, .path = @fromBackingInt(0) },
+        .{ .size = 230, .timestamp = 3, .hash = 4, .path = @fromBackingInt(8) },
     },
     .outputs = &.{.{ .inputs_hash = 5, .path = @fromBackingInt(15), .files = @fromBackingInt(0) }},
 };
@@ -372,27 +378,42 @@ test "addFile: the same path is stored once" {
     try std.testing.expectEqual(2, builder.files.items.len);
 }
 
-test "addFile: stores the file's size, mtime, hash and path" {
+// Make freshly written files old enough to trust without sleeping.
+fn laterIo(vtable: *std.Io.VTable) std.Io {
+    var io = std.testing.io;
+    vtable.* = io.vtable.*;
+    vtable.now = struct {
+        fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            const time = clock.now(std.testing.io);
+            return if (clock == .real) time.addDuration(.fromSeconds(10)) else time;
+        }
+    }.now;
+    io.vtable = vtable;
+    return io;
+}
+
+test "addFile: stores the file's size, timestamp, hash and path" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "build.c", .data = "int x = 1;" });
-    // Last changed in 2001, so the mtime is old enough to be stored.
-    const mtime = 1_000_000_000 * std.time.ns_per_s;
-    try tmp.dir.setTimestamps(std.testing.io, "build.c", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = mtime } } });
+    const old: std.Io.Timestamp = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s);
+    try tmp.dir.setTimestamps(std.testing.io, "build.c", .{ .modify_timestamp = .{ .new = old } });
+    const stat = try tmp.dir.statFile(std.testing.io, "build.c", .{});
 
+    var vtable: std.Io.VTable = undefined;
     var builder: Builder = .{};
-    _ = try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, "build.c");
+    _ = try builder.addFile(arena.allocator(), laterIo(&vtable), tmp.dir, "build.c");
 
     const file = builder.files.items[0];
     try std.testing.expectEqual(10, file.size);
-    try std.testing.expectEqual(mtime, file.mtime);
+    try std.testing.expectEqual(stat.ctime.nanoseconds, file.timestamp);
     try std.testing.expectEqual(std.hash.XxHash3.hash(0, "int x = 1;"), file.hash);
     try std.testing.expectEqualStrings("build.c", file.path.slice(builder.table.bytes.items));
 }
 
-test "addFile: a file changed just now gets mtime 0" {
+test "addFile: a file changed just now gets timestamp 0" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -402,7 +423,7 @@ test "addFile: a file changed just now gets mtime 0" {
     var builder: Builder = .{};
     _ = try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, "build.c");
 
-    try std.testing.expectEqual(0, builder.files.items[0].mtime);
+    try std.testing.expectEqual(0, builder.files.items[0].timestamp);
 }
 
 test "addOutput: stores each output's path, inputs hash and files" {
@@ -457,18 +478,15 @@ test "findChangedFiles: only files with different content, or missing ones" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const old: std.Io.File.SetTimestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s } };
     var builder: Builder = .{};
+    var vtable: std.Io.VTable = undefined;
     for ([_][]const u8{ "same.h", "touched.h", "edited.h", "longer.h", "deleted.h", "recent.h" }) |path| {
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = "int x = 1;" });
-        // recent.h keeps its new mtime, so 0 is stored for it.
-        if (!std.mem.eql(u8, path, "recent.h")) {
-            try tmp.dir.setTimestamps(std.testing.io, path, .{ .modify_timestamp = old });
-        }
-        _ = try builder.addFile(arena.allocator(), std.testing.io, tmp.dir, path);
+        // Only same.h has a trusted timestamp. The others may change within one clock tick.
+        const io = if (std.mem.eql(u8, path, "same.h")) laterIo(&vtable) else std.testing.io;
+        _ = try builder.addFile(arena.allocator(), io, tmp.dir, path);
     }
 
-    // Writing a file also gives it a new mtime.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "touched.h", .data = "int x = 1;" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "edited.h", .data = "int x = 2;" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "longer.h", .data = "int x = 100;" });
@@ -486,27 +504,27 @@ test "findChangedFiles: only files with different content, or missing ones" {
     }
 }
 
-test "findChangedFiles: a file with the same size and mtime isn't read" {
+test "findChangedFiles: a file with the same size and timestamp isn't read" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const mtime = 1_000_000_000 * std.time.ns_per_s;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "util.h", .data = "int x = 1;" });
-    try tmp.dir.setTimestamps(std.testing.io, "util.h", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = mtime } } });
+    const stat = try tmp.dir.statFile(std.testing.io, "util.h", .{});
+    const timestamp: i64 = @intCast(changeTime(stat).nanoseconds);
 
     // The stored hash is wrong, so reading the file would mark it as changed.
     var manifest: Manifest = .{
         .string_bytes = "util.h\x00",
         .lists = &.{},
-        .files = &.{.{ .size = 10, .mtime = mtime, .hash = 0, .path = @fromBackingInt(0) }},
+        .files = &.{.{ .size = 10, .timestamp = timestamp, .hash = 0, .path = @fromBackingInt(0) }},
         .outputs = &.{},
     };
     const changed = try manifest.findChangedFiles(arena.allocator(), std.testing.io, tmp.dir);
     try std.testing.expect(!changed.isSet(0));
 }
 
-test "findChangedFiles: a file saved again with the same content gets its new mtime" {
+test "findChangedFiles: replacing a file can preserve its size and mtime" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -515,16 +533,24 @@ test "findChangedFiles: a file saved again with the same content gets its new mt
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "util.h", .data = "int x = 1;" });
     try tmp.dir.setTimestamps(std.testing.io, "util.h", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = mtime } } });
 
-    const hash = std.hash.XxHash3.hash(0, "int x = 1;");
-    var manifest: Manifest = .{
-        .string_bytes = "util.h\x00",
-        .lists = &.{},
-        .files = &.{.{ .size = 10, .mtime = 5, .hash = hash, .path = @fromBackingInt(0) }},
-        .outputs = &.{},
-    };
-    const changed = try manifest.findChangedFiles(arena.allocator(), std.testing.io, tmp.dir);
-    try std.testing.expect(!changed.isSet(0));
-    try std.testing.expectEqual(mtime, manifest.files[0].mtime);
+    const stat = try tmp.dir.statFile(std.testing.io, "util.h", .{});
+    try std.testing.expect(stat.ctime.nanoseconds > mtime);
+
+    // With the old mtime preserved, a new ctime should trigger a hash check.
+    var vtable: std.Io.VTable = undefined;
+    const io = laterIo(&vtable);
+    for ([_][]const u8{ "int x = 1;", "int x = 2;" }, [_]bool{ false, true }) |previous, expected| {
+        const hash = std.hash.XxHash3.hash(0, previous);
+        var manifest: Manifest = .{
+            .string_bytes = "util.h\x00",
+            .lists = &.{},
+            .files = &.{.{ .size = 10, .timestamp = mtime, .hash = hash, .path = @fromBackingInt(0) }},
+            .outputs = &.{},
+        };
+        const changed = try manifest.findChangedFiles(arena.allocator(), io, tmp.dir);
+        try std.testing.expectEqual(expected, changed.isSet(0));
+        if (!expected) try std.testing.expectEqual(stat.ctime.nanoseconds, manifest.files[0].timestamp);
+    }
 }
 
 test "isUpToDate: the same inputs hash and no changed files" {
