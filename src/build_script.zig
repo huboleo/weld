@@ -179,7 +179,7 @@ fn runnerArgv(ctx: Context, home: Home, zig: Zig, project: Project) ![]const []c
 }
 
 /// Compiles the project's build script and links it with the runtime (written by ensureRuntimeIsInstalled) into the build runner.
-/// Compiler errors are shown to the user unchanged.
+/// Compiler warnings and errors are shown to the user unchanged.
 fn compileRunner(ctx: Context, project: Project, argv: []const []const u8) !void {
     // The compiler doesn't create the runner's folder itself.
     try project.dir.createDirPath(ctx.io, project.out_dir);
@@ -189,11 +189,10 @@ fn compileRunner(ctx: Context, project: Project, argv: []const []const u8) !void
         .cwd = context.childCwd(project.dir),
     });
 
-    if (!result.term.success()) {
-        try ctx.err.print("the build script failed to compile:\n", .{});
-        try ctx.err.print("{s}", .{result.stderr});
-        return error.AlreadyReported;
-    }
+    const failed = !result.term.success();
+    if (failed) try ctx.err.writeAll("the build script failed to compile:\n");
+    try ctx.err.writeAll(result.stderr);
+    if (failed) return error.AlreadyReported;
 }
 
 /// The files the build script was compiled from, read from the depfile (`-MMD`): `build.c` and
@@ -543,6 +542,7 @@ test "compileRunner: a script that doesn't compile shows the compiler's errors" 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "void build(weld_build* b) { oops }" });
 
     try testing.expectError(error.AlreadyReported, compileTestRunner(ctx, .c));
+    try testing.expect(std.mem.startsWith(u8, output.written(), "the build script failed to compile:\n"));
     try testing.expect(std.mem.indexOf(u8, output.written(), "error:") != null);
 }
 
@@ -1118,9 +1118,14 @@ test "describe: only builds again when a file's content or the command changed" 
     // A header with the same size, then the script itself.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"two\"\n" });
     try expectDescribe(ctx, Home.for_tests, .built, "two");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script ++ "// edited\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script ++ "#warning WELD_WARNING_PROBE\n" });
     try expectDescribe(ctx, Home.for_tests, .built, "two");
+    try testing.expectEqual(1, std.mem.count(u8, output.written(), "warning: WELD_WARNING_PROBE"));
+    try testing.expect(std.mem.indexOf(u8, output.written(), "failed to compile") == null);
+
+    output.clearRetainingCapacity();
     try expectDescribe(ctx, Home.for_tests, .saved, "two");
+    try testing.expectEqualStrings("", output.written());
 
     // Another runtime folder, as after updating weld, changes the paths in the command.
     const other_home: Home = .{ .dir = "other-home", .runtime_dir = "other-home/runtime" };
