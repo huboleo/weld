@@ -172,6 +172,7 @@ fn runnerArgv(ctx: Context, home: Home, zig: Zig, project: Project) ![]const []c
         "-o",
         runner_path,
         "-MMD",
+        "-MV",
         "-MF",
         depfile_path,
     });
@@ -1072,7 +1073,7 @@ test "describe: from a subfolder, everything happens in the project's root" {
 /// A build script that takes its target's name from a header, so the tests below can change both.
 const named_script =
     \\#include <weld/build.h>
-    \\#include "name.h"
+    \\#include "#my name#a$$.h"
     \\void build(weld_build *b) {
     \\    weld_executable_options options = { .name = NAME, .sources = WELD_LIST("src/") };
     \\    weld_add_executable(b, &options);
@@ -1104,18 +1105,18 @@ test "describe: only builds again when a file's content or the command changed" 
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "name.h", .data = "#define NAME \"one\"\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"one\"\n" });
 
     try expectDescribe(ctx, Home.for_tests, .built, "one");
     try expectDescribe(ctx, Home.for_tests, .saved, "one");
 
     // Another mtime, but the same content.
     const mtime: std.Io.Timestamp = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s };
-    try tmp.dir.setTimestamps(testing.io, "name.h", .{ .modify_timestamp = .{ .new = mtime } });
+    try tmp.dir.setTimestamps(testing.io, "#my name#a$$.h", .{ .modify_timestamp = .{ .new = mtime } });
     try expectDescribe(ctx, Home.for_tests, .saved, "one");
 
     // A header with the same size, then the script itself.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "name.h", .data = "#define NAME \"two\"\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"two\"\n" });
     try expectDescribe(ctx, Home.for_tests, .built, "two");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script ++ "// edited\n" });
     try expectDescribe(ctx, Home.for_tests, .built, "two");
@@ -1137,7 +1138,7 @@ test "describe: builds again when a saved file is missing or damaged" {
     var ctx = testContext(tmp.dir, &output.writer);
     ctx.arena = arena.allocator();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "name.h", .data = "#define NAME \"one\"\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"one\"\n" });
     try expectDescribe(ctx, Home.for_tests, .built, "one");
 
     for ([_][]const u8{ test_description_path, test_manifest_path }) |path| {
