@@ -387,10 +387,11 @@ fn writeNewFile(ctx: Context, path: []const u8, content: []const u8) !bool {
 }
 
 fn fillTemplate(allocator: std.mem.Allocator, template: []const u8, name: []const u8, ident: []const u8) ![]u8 {
-    const with_name = try std.mem.replaceOwned(u8, allocator, template, "WELD_NAME", name);
-    defer allocator.free(with_name);
+    // An identifier can't contain WELD-NAME, so neither replacement changes the other.
+    const with_ident = try std.mem.replaceOwned(u8, allocator, template, "WELD_IDENT", ident);
+    defer allocator.free(with_ident);
 
-    return std.mem.replaceOwned(u8, allocator, with_name, "WELD_IDENT", ident);
+    return std.mem.replaceOwned(u8, allocator, with_ident, "WELD-NAME", name);
 }
 
 // ---------------------------------------------------------------- tests
@@ -595,15 +596,37 @@ test "toValidName: what can't be fixed without guessing is an error" {
     try testing.expectError(error.EmptyProjectName, toValidName(allocator, "(!)"));
 }
 
-test "fillTemplate: replaces both placeholders everywhere" {
-    const result = try fillTemplate(
-        testing.allocator,
-        "#include <WELD_NAME/WELD_NAME.h>\nvoid WELD_IDENT_say_hello(void);",
-        "my-lib",
-        "my_lib",
-    );
-    defer testing.allocator.free(result);
-    try testing.expectEqualStrings("#include <my-lib/my-lib.h>\nvoid my_lib_say_hello(void);", result);
+test "fillTemplate: placeholder text in a library name stays intact" {
+    const source = try fillTemplate(testing.allocator, @embedFile("templates/lib.c"), "WELD_IDENT-kit", "WELD_IDENT_kit");
+    defer testing.allocator.free(source);
+    try testing.expect(std.mem.indexOf(u8, source, "#include <WELD_IDENT-kit/WELD_IDENT-kit.h>") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "void WELD_IDENT_kit_say_hello(void)") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "Hello from WELD_IDENT-kit!") != null);
+}
+
+test "fillTemplate: only the C++ namespace gets the _lib suffix" {
+    const cases = [_][2][]const u8{
+        .{ "shapes", "shapes_lib" },
+        .{ "class", "class_lib" },
+        .{ "time", "time_lib" },
+        .{ "printf", "printf_lib" },
+        .{ "my-lib", "my_lib_lib" },
+        .{ "WELD_IDENT-kit", "WELD_IDENT_kit_lib" },
+        .{ "WELD_NAME", "WELD_NAME_lib" },
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    inline for (cases) |case| {
+        const name = case[0];
+        const ident = try transformNameIntoIdentifier(allocator, name);
+        const header = try fillTemplate(allocator, @embedFile("templates/lib.hpp"), name, ident);
+        const source = try fillTemplate(allocator, @embedFile("templates/lib.cpp"), name, ident);
+        try testing.expect(std.mem.indexOf(u8, header, "namespace " ++ case[1] ++ " {") != null);
+        try testing.expect(std.mem.indexOf(u8, source, "void " ++ case[1] ++ "::say_hello()") != null);
+        try testing.expect(std.mem.indexOf(u8, source, "#include <" ++ name ++ "/" ++ name ++ ".hpp>") != null);
+    }
 }
 
 test "resolveProjectName: gives the name of the directory" {
