@@ -82,22 +82,45 @@ pub fn testContext(dir: Io.Dir, writer: *Io.Writer) Context {
     };
 }
 
+/// Owns the temporary directory, arena and captured output for one test.
+pub const TestContext = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    output: Io.Writer.Allocating,
+
+    pub fn init() TestContext {
+        return .{
+            .tmp = std.testing.tmpDir(.{}),
+            .arena = .init(std.testing.allocator),
+            .output = .init(std.testing.allocator),
+        };
+    }
+
+    pub fn deinit(self: *TestContext) void {
+        self.output.deinit();
+        self.tmp.cleanup();
+        self.arena.deinit();
+    }
+
+    /// The returned context points into self, so keep it in place until the test ends.
+    pub fn context(self: *TestContext) Context {
+        var ctx = testContext(self.tmp.dir, &self.output.writer);
+        ctx.arena = self.arena.allocator();
+        return ctx;
+    }
+};
+
 test "lockInstall: another weld can't lock the same path until the lock is closed" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer output.deinit();
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
 
     // home/runtime/ doesn't exist yet: lockInstall creates it.
     const lock = try lockInstall(ctx, "home/runtime/abc", "weld's runtime");
-    try std.testing.expectEqualStrings("", output.written()); // nobody else held it, so no waiting
+    try std.testing.expectEqualStrings("", t.output.written()); // nobody else held it, so no waiting
 
     // A second open of the lock file stands in for another weld: the OS locks per open file.
-    const other = try tmp.dir.openFile(std.testing.io, "home/runtime/abc.lock", .{});
+    const other = try t.tmp.dir.openFile(std.testing.io, "home/runtime/abc.lock", .{});
     defer other.close(std.testing.io);
     try std.testing.expect(!try other.tryLock(std.testing.io, .exclusive));
 

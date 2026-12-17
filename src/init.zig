@@ -439,18 +439,13 @@ test "createDir: creates nested directories and accepts existing ones" {
 }
 
 test "writeBuildScript: writes the template for the language and project type, with the project's name" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
 
     try writeBuildScript(ctx, .@"c++", .library, "shapes");
 
-    const content = try tmp.dir.readFileAlloc(testing.io, "build.cpp", testing.allocator, .limited(4096));
+    const content = try t.tmp.dir.readFileAlloc(testing.io, "build.cpp", testing.allocator, .limited(4096));
     defer testing.allocator.free(content);
     try testing.expectEqualStrings(
         \\#include <weld/build.hpp>
@@ -468,22 +463,17 @@ test "writeBuildScript: writes the template for the language and project type, w
 }
 
 test "writeBuildScript: never overwrites an existing file" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
 
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "mine" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "mine" });
     try writeBuildScript(ctx, .c, .executable, "shapes");
 
-    const content = try tmp.dir.readFileAlloc(testing.io, "build.c", testing.allocator, .limited(4096));
+    const content = try t.tmp.dir.readFileAlloc(testing.io, "build.c", testing.allocator, .limited(4096));
     defer testing.allocator.free(content);
     try testing.expectEqualStrings("mine", content);
-    try testing.expectEqualStrings("build.c already exists\n", output.written());
+    try testing.expectEqualStrings("build.c already exists\n", t.output.written());
 }
 
 test "writeClangFormat: C projects get char *p, C++ projects char* p" {

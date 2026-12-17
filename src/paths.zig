@@ -139,7 +139,6 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-const testContext = context.testContext;
 
 test "isSource: C and C++ extensions" {
     try testing.expect(isSource("main.c"));
@@ -200,31 +199,21 @@ const main_c = "src" ++ std.fs.path.sep_str ++ "main.c";
 const http_cpp = "src" ++ std.fs.path.sep_str ++ "net" ++ std.fs.path.sep_str ++ "http.cpp";
 
 test "expand: a directory gives every source under it, sorted" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{ "src/net/http.cpp", "src/net/http.h", "src/main.c", "src/README", "other.c" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{ "src/net/http.cpp", "src/net/http.h", "src/main.c", "src/README", "other.c" });
 
-    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{"src/"});
+    const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{"src/"});
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
 }
 
 test "expand: scanning the root skips only the project's own build script, output and Git directory" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    const project = Project.forTests(tmp.dir, .c);
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    const project = Project.forTests(t.tmp.dir, .c);
 
     const sep = std.fs.path.sep_str;
     const expected: []const []const u8 = &.{
@@ -235,8 +224,8 @@ test "expand: scanning the root skips only the project's own build script, outpu
         "src" ++ sep ++ "weld-out" ++ sep ++ "nested.c",
         "weld-output" ++ sep ++ "other.c",
     };
-    try createFiles(tmp.dir, expected);
-    try createFiles(tmp.dir, &.{ "build.c", "weld-out/generated.c", ".git/internal.c" });
+    try createFiles(t.tmp.dir, expected);
+    try createFiles(t.tmp.dir, &.{ "build.c", "weld-out/generated.c", ".git/internal.c" });
 
     for ([_][]const u8{ ".", "./", "src/.." }) |root| {
         const sources = try expand(ctx, project, &.{root});
@@ -249,159 +238,109 @@ test "expand: scanning the root skips only the project's own build script, outpu
 }
 
 test "expand: a file gives itself" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
 
-    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{"src/main.c"});
+    const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{"src/main.c"});
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{main_c}), sources.files);
     try testing.expectEqual(0, sources.directories.len); // only directory entries give -iquote
 }
 
 test "expand: a file found several times is returned once" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
 
-    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "src/", "src", "./src", "src//net/", "src/main.c", "./src/main.c" });
+    const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "src/", "src", "./src", "src//net/", "src/main.c", "./src/main.c" });
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
 }
 
 test "expand: each directory is returned once, in the order of sources" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{ "src/net/http.cpp", "lib/util.c" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{ "src/net/http.cpp", "lib/util.c" });
 
-    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "src/net/", "src/", "./src", "lib", "lib/util.c" });
+    const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "src/net/", "src/", "./src", "lib", "lib/util.c" });
 
     const src_net = "src" ++ std.fs.path.sep_str ++ "net";
     try testing.expectEqualDeep(@as([]const []const u8, &.{ src_net, "src", "lib" }), sources.directories);
 }
 
 test "expand: a directory without sources gives nothing" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{"include/app.h"});
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{"include/app.h"});
 
-    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{"include/"});
+    const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{"include/"});
 
     try testing.expectEqual(0, sources.files.len);
 }
 
 test "expand: a missing path is reported" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
 
-    try testing.expectError(error.AlreadyReported, expand(ctx, Project.forTests(tmp.dir, .c), &.{"src/"}));
-    try testing.expectEqualStrings("source 'src/' not found\n", output.written());
+    try testing.expectError(error.AlreadyReported, expand(ctx, Project.forTests(t.tmp.dir, .c), &.{"src/"}));
+    try testing.expectEqualStrings("source 'src/' not found\n", t.output.written());
 }
 
 test "expand: a named file that isn't a source is reported" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{"notes.txt"});
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{"notes.txt"});
 
-    try testing.expectError(error.AlreadyReported, expand(ctx, Project.forTests(tmp.dir, .c), &.{"notes.txt"}));
-    try testing.expectEqualStrings("source 'notes.txt' has an unsupported file type\n", output.written());
+    try testing.expectError(error.AlreadyReported, expand(ctx, Project.forTests(t.tmp.dir, .c), &.{"notes.txt"}));
+    try testing.expectEqualStrings("source 'notes.txt' has an unsupported file type\n", t.output.written());
 }
 
 test "expand: an excluded directory and an excluded file are left out" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp", "src/experimental/new.c", "src/old.c" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{ "src/main.c", "src/net/http.cpp", "src/experimental/new.c", "src/old.c" });
 
-    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "src/", "!src/experimental/", "!src/old.c" });
+    const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "src/", "!src/experimental/", "!src/old.c" });
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
 }
 
 test "expand: an exclude matches however the path is written" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{ "src/main.c", "src/net/http.cpp" });
 
-    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "./src", "!src//net/" });
+    const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "./src", "!src//net/" });
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{main_c}), sources.files);
 }
 
 test "expand: a missing exclude is reported" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{"src/main.c"});
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{"src/main.c"});
 
-    try testing.expectError(error.AlreadyReported, expand(ctx, Project.forTests(tmp.dir, .c), &.{ "src/", "!src/exprimental/" }));
-    try testing.expectEqualStrings("exclude 'src/exprimental/' not found\n", output.written());
+    try testing.expectError(error.AlreadyReported, expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "src/", "!src/exprimental/" }));
+    try testing.expectEqualStrings("exclude 'src/exprimental/' not found\n", t.output.written());
 }
 
 test "expand: a file or directory named on its own is kept, whatever the order" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try createFiles(tmp.dir, &.{ "src/main.c", "src/net/http.cpp", "src/other.c" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try createFiles(t.tmp.dir, &.{ "src/main.c", "src/net/http.cpp", "src/other.c" });
 
-    const sources = try expand(ctx, Project.forTests(tmp.dir, .c), &.{ "!src/", "src/main.c", "!src/net/", "src/net/" });
+    const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "!src/", "src/main.c", "!src/net/", "src/net/" });
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
 }

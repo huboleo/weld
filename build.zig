@@ -61,7 +61,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    runtime.root_module.addImport("build_h", build_h.createModule());
 
     b.installArtifact(runtime);
 

@@ -115,22 +115,17 @@ const testing = std.testing;
 const test_weld_zon = ".{ .zig = \"" ++ Zig.default_release.version ++ "\" }";
 
 test "find: weld.zon and build.c in the current folder" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
 
     const project = try find(ctx);
     defer project.close(testing.io);
 
-    try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator()), project.root);
-    try testing.expectEqualStrings(try std.fs.path.join(arena.allocator(), &.{ project.root, "weld-out" }), project.out_dir);
+    try testing.expectEqualStrings(try t.tmp.dir.realPathFileAlloc(testing.io, ".", ctx.arena), project.root);
+    try testing.expectEqualStrings(try std.fs.path.join(ctx.arena, &.{ project.root, "weld-out" }), project.out_dir);
     try testing.expectEqual(Language.c, project.language);
     try testing.expectEqualStrings(Zig.default_release.version, project.zig_release.version);
 }
@@ -183,71 +178,51 @@ test "find: a build script without weld.zon is an error, even with a weld.zon fu
 }
 
 test "find: weld.zon without a build script is an error" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
 
     try testing.expectError(error.AlreadyReported, find(ctx));
 
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
-    const expected = try std.fmt.allocPrint(arena.allocator(), "weld.zon found in {s}, but no build.c or build.cpp\n", .{root});
-    try testing.expectEqualStrings(expected, output.written());
+    const root = try t.tmp.dir.realPathFileAlloc(testing.io, ".", ctx.arena);
+    const expected = try std.fmt.allocPrint(ctx.arena, "weld.zon found in {s}, but no build.c or build.cpp\n", .{root});
+    try testing.expectEqualStrings(expected, t.output.written());
 }
 
 test "find: both build scripts is an error" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = test_weld_zon });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
 
     try testing.expectError(error.AlreadyReported, find(ctx));
 
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
-    const expected = try std.fmt.allocPrint(arena.allocator(), "both build.c and build.cpp exist in {s}, a project can only have one\n", .{root});
-    try testing.expectEqualStrings(expected, output.written());
+    const root = try t.tmp.dir.realPathFileAlloc(testing.io, ".", ctx.arena);
+    const expected = try std.fmt.allocPrint(ctx.arena, "both build.c and build.cpp exist in {s}, a project can only have one\n", .{root});
+    try testing.expectEqualStrings(expected, t.output.written());
 }
 
 test "readWeldZon: a version weld doesn't support is an error that lists the supported ones" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = ".{ .zig = \"0.0.0\" }" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = ".{ .zig = \"0.0.0\" }" });
 
-    try testing.expectError(error.AlreadyReported, readWeldZon(ctx, tmp.dir));
+    try testing.expectError(error.AlreadyReported, readWeldZon(ctx, t.tmp.dir));
 
-    try testing.expectEqualStrings("weld.zon: Zig 0.0.0 isn't supported, weld supports " ++ Zig.supported_versions ++ "\n", output.written());
+    try testing.expectEqualStrings("weld.zon: Zig 0.0.0 isn't supported, weld supports " ++ Zig.supported_versions ++ "\n", t.output.written());
 }
 
 test "readWeldZon: a weld.zon without .zig is an error with its line and column" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = ".{}" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "weld.zon", .data = ".{}" });
 
-    try testing.expectError(error.AlreadyReported, readWeldZon(ctx, tmp.dir));
+    try testing.expectError(error.AlreadyReported, readWeldZon(ctx, t.tmp.dir));
 
-    try testing.expectEqualStrings("weld.zon:1:2: error: missing required field zig\n", output.written());
+    try testing.expectEqualStrings("weld.zon:1:2: error: missing required field zig\n", t.output.written());
 }

@@ -188,28 +188,23 @@ fn testTarget(sources: []const []const u8, includes: []const []const u8) TextTar
 /// Checks the arguments `write` gives the first file of `targets[0]`. The targets' sources are
 /// created first, empty: a path ending in `/` as a folder, any other as a file.
 fn expectArguments(expected: []const []const u8, targets: []const TextTarget, links: []const description.Link) !void {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, "weld-out");
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, "weld-out");
     for (targets) |target| {
         for (target.sources) |source| {
             if (std.mem.endsWith(u8, source, "/")) {
-                try tmp.dir.createDirPath(testing.io, source);
+                try t.tmp.dir.createDirPath(testing.io, source);
             } else {
-                try tmp.dir.writeFile(testing.io, .{ .sub_path = source, .data = "" });
+                try t.tmp.dir.writeFile(testing.io, .{ .sub_path = source, .data = "" });
             }
         }
     }
 
-    try write(ctx, Home.for_tests, Project.forTests(tmp.dir, .c), try description.fromText(ctx.arena, targets, links), no_zig_flags);
+    try write(ctx, Home.for_tests, Project.forTests(t.tmp.dir, .c), try description.fromText(ctx.arena, targets, links), no_zig_flags);
 
-    const json = try tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
+    const json = try t.tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
     const entries = try std.json.parseFromSliceLeaky([]const Entry, ctx.arena, json, .{});
     // Entry 0 is the build script.
     try testing.expectEqualDeep(expected, entries[1].arguments);
@@ -354,21 +349,16 @@ test "write: one entry for every file of every target" {
 }
 
 test "write: a build.cpp gets clang++ and C++23" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, "weld-out");
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, "weld-out");
 
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
     const desc = try description.fromText(ctx.arena, &.{testTarget(&.{"."}, &.{})}, &.{});
-    try write(ctx, Home.for_tests, Project.forTests(tmp.dir, .@"c++"), desc, test_zig_flags);
+    try write(ctx, Home.for_tests, Project.forTests(t.tmp.dir, .@"c++"), desc, test_zig_flags);
 
-    const json = try tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
+    const json = try t.tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
     const entries = try std.json.parseFromSliceLeaky([]const Entry, ctx.arena, json, .{});
 
     try testing.expectEqual(1, entries.len);
@@ -380,44 +370,34 @@ test "write: a build.cpp gets clang++ and C++23" {
 }
 
 test "write: the same content keeps the file, a new source replaces it" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.c", .data = "" });
-    const project = Project.forTests(tmp.dir, .c);
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, "weld-out");
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "main.c", .data = "" });
+    const project = Project.forTests(t.tmp.dir, .c);
     const no_targets: Description = try description.fromText(ctx.arena, &.{}, &.{});
 
     try write(ctx, Home.for_tests, project, no_targets, test_zig_flags);
     // Set far in the past, so any write, even one in the same clock tick, changes it.
     const old_mtime: std.Io.Timestamp = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s);
-    try tmp.dir.setTimestamps(testing.io, compile_commands_path, .{ .modify_timestamp = .{ .new = old_mtime } });
+    try t.tmp.dir.setTimestamps(testing.io, compile_commands_path, .{ .modify_timestamp = .{ .new = old_mtime } });
 
     try write(ctx, Home.for_tests, project, no_targets, test_zig_flags);
-    try testing.expectEqual(old_mtime, (try tmp.dir.statFile(testing.io, compile_commands_path, .{})).mtime);
+    try testing.expectEqual(old_mtime, (try t.tmp.dir.statFile(testing.io, compile_commands_path, .{})).mtime);
 
     try write(ctx, Home.for_tests, project, try description.fromText(ctx.arena, &.{testTarget(&.{"main.c"}, &.{})}, &.{}), test_zig_flags);
-    try testing.expect(!std.meta.eql(old_mtime, (try tmp.dir.statFile(testing.io, compile_commands_path, .{})).mtime));
+    try testing.expect(!std.meta.eql(old_mtime, (try t.tmp.dir.statFile(testing.io, compile_commands_path, .{})).mtime));
 }
 
 test "write: a missing source is reported and no file is written" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, "weld-out");
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, "weld-out");
 
-    try testing.expectError(error.AlreadyReported, write(ctx, Home.for_tests, Project.forTests(tmp.dir, .c), try description.fromText(ctx.arena, &.{testTarget(&.{"src/"}, &.{})}, &.{}), test_zig_flags));
+    try testing.expectError(error.AlreadyReported, write(ctx, Home.for_tests, Project.forTests(t.tmp.dir, .c), try description.fromText(ctx.arena, &.{testTarget(&.{"src/"}, &.{})}, &.{}), test_zig_flags));
 
-    try testing.expectEqualStrings("source 'src/' not found\n", output.written());
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, compile_commands_path, .{}));
+    try testing.expectEqualStrings("source 'src/' not found\n", t.output.written());
+    try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(testing.io, compile_commands_path, .{}));
 }

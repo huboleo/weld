@@ -316,21 +316,16 @@ const test_manifest_path = "weld-out/" ++ manifest_name;
 // The tests that compile a build script use Zig.real_for_tests.
 
 test "ensureRuntimeIsInstalled: writes every file into weld's home, read-only" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
 
     try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
     for (runtime_files) |file| {
         const path = try runtimePath(ctx, Home.for_tests, file.sub_path);
-        try testing.expectEqualStrings(file.data, try tmp.dir.readFileAlloc(testing.io, path, ctx.arena, .unlimited));
-        try testing.expect(isReadOnly((try tmp.dir.statFile(testing.io, path, .{})).permissions));
+        try testing.expectEqualStrings(file.data, try t.tmp.dir.readFileAlloc(testing.io, path, ctx.arena, .unlimited));
+        try testing.expect(isReadOnly((try t.tmp.dir.statFile(testing.io, path, .{})).permissions));
     }
     // Every static library (ar archive) starts with this signature.
     try testing.expect(std.mem.startsWith(u8, runtime_lib, "!<arch>\n"));
@@ -339,20 +334,15 @@ test "ensureRuntimeIsInstalled: writes every file into weld's home, read-only" {
 }
 
 test "ensureRuntimeIsInstalled: an existing runtime folder is left as it is" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, Home.for_tests.runtime_dir);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = try runtimePath(ctx, Home.for_tests, "marker"), .data = "old" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, Home.for_tests.runtime_dir);
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = try runtimePath(ctx, Home.for_tests, "marker"), .data = "old" });
 
     try ensureRuntimeIsInstalled(ctx, Home.for_tests);
 
-    try tmp.dir.access(testing.io, try runtimePath(ctx, Home.for_tests, "marker"), .{});
+    try t.tmp.dir.access(testing.io, try runtimePath(ctx, Home.for_tests, "marker"), .{});
     try testing.expect(!try context.fileExists(ctx, try runtimePath(ctx, Home.for_tests, runtime_lib_sub_path)));
 }
 
@@ -373,18 +363,11 @@ fn compileTestRunner(ctx: Context, language: Language) !void {
 }
 
 test "compileRunner: links a build script with the runtime" {
-    // std.process.run allocates the child's output from ctx.arena, so the
-    // tests give it a real arena instead of the leak-checking allocator.
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
 
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
 
     try compileTestRunner(ctx, .c);
 
@@ -392,17 +375,12 @@ test "compileRunner: links a build script with the runtime" {
 }
 
 test "compileRunner: the depfile lists the project's headers, not weld's" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, "shared");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shared/names.h", .data = "#define APP \"app\"\n" });
-    try tmp.dir.writeFile(testing.io, .{
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, "shared");
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "shared/names.h", .data = "#define APP \"app\"\n" });
+    try t.tmp.dir.writeFile(testing.io, .{
         .sub_path = "build.c",
         .data =
         \\#include <weld/build.h>
@@ -413,7 +391,7 @@ test "compileRunner: the depfile lists the project's headers, not weld's" {
 
     try compileTestRunner(ctx, .c);
 
-    const depfile = try tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
+    const depfile = try t.tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
     try testing.expect(std.mem.indexOf(u8, depfile, "shared/names.h") != null);
     try testing.expect(std.mem.indexOf(u8, depfile, "build.h") == null);
     // The compiler's real output reads back as the script and its header.
@@ -421,17 +399,12 @@ test "compileRunner: the depfile lists the project's headers, not weld's" {
 }
 
 test "compileRunner: a C++ depfile lists build.cpp's headers" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, "shared");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shared/names.hpp", .data = "#define APP \"app\"\n" });
-    try tmp.dir.writeFile(testing.io, .{
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, "shared");
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "shared/names.hpp", .data = "#define APP \"app\"\n" });
+    try t.tmp.dir.writeFile(testing.io, .{
         .sub_path = "build.cpp",
         .data =
         \\#include <weld/build.hpp>
@@ -443,7 +416,7 @@ test "compileRunner: a C++ depfile lists build.cpp's headers" {
     try compileTestRunner(ctx, .@"c++");
 
     // Two sources in one command would race for the one depfile, so build.cpp must be the only one.
-    const depfile = try tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
+    const depfile = try t.tmp.dir.readFileAlloc(testing.io, test_depfile_path, ctx.arena, .unlimited);
     try testing.expect(std.mem.indexOf(u8, depfile, "shared/names.hpp") != null);
 }
 
@@ -490,29 +463,24 @@ test "depfileInputs: a broken depfile is an error" {
 }
 
 test "writeManifest: the build runner with the files from its depfile" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
 
     // The depfile is written by hand, so the test doesn't have to compile anything.
-    try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "int x = 1;" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "names.h", .data = "int y;" });
-    const project = Project.forTests(tmp.dir, .c);
+    try t.tmp.dir.createDirPath(testing.io, "weld-out");
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "int x = 1;" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "names.h", .data = "int y;" });
+    const project = Project.forTests(t.tmp.dir, .c);
 
     // The header changed during the build but kept an older mtime.
     const old: std.Io.Timestamp = .fromNanoseconds(1_000_000_000 * std.time.ns_per_s);
-    try tmp.dir.setTimestamps(testing.io, "names.h", .{ .modify_timestamp = .{ .new = old } });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_depfile_path, .data = "build.o: names.h\n" });
+    try t.tmp.dir.setTimestamps(testing.io, "names.h", .{ .modify_timestamp = .{ .new = old } });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = test_depfile_path, .data = "build.o: names.h\n" });
     try writeManifest(ctx, project, 5, old.addDuration(.fromSeconds(1)));
     try testing.expect(!try context.fileExists(ctx, test_manifest_path));
 
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_depfile_path, .data = "build.o: build.c names.h\n" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = test_depfile_path, .data = "build.o: build.c names.h\n" });
     try writeManifest(ctx, project, 5, std.Io.Clock.real.now(testing.io).addDuration(.fromSeconds(1)));
     const manifest = try readSaved(Manifest, ctx, project, manifest_name);
 
@@ -529,32 +497,22 @@ test "writeManifest: the build runner with the files from its depfile" {
 }
 
 test "compileRunner: a script that doesn't compile shows the compiler's errors" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
 
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "void build(weld_build* b) { oops }" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "void build(weld_build* b) { oops }" });
 
     try testing.expectError(error.AlreadyReported, compileTestRunner(ctx, .c));
-    try testing.expect(std.mem.startsWith(u8, output.written(), "the build script failed to compile:\n"));
-    try testing.expect(std.mem.indexOf(u8, output.written(), "error:") != null);
+    try testing.expect(std.mem.startsWith(u8, t.output.written(), "the build script failed to compile:\n"));
+    try testing.expect(std.mem.indexOf(u8, t.output.written(), "error:") != null);
 }
 
 test "compileRunner: compiles build.cpp as C++23" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{
         .sub_path = "build.cpp",
         .data =
         \\#include <weld/build.hpp>
@@ -569,18 +527,13 @@ test "compileRunner: compiles build.cpp as C++23" {
 }
 
 test "compileRunner: a C++ script that doesn't compile shows the compiler's errors" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "void build(weld::Build& b) { oops }" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "void build(weld::Build& b) { oops }" });
 
     try testing.expectError(error.AlreadyReported, compileTestRunner(ctx, .@"c++"));
-    try testing.expect(std.mem.indexOf(u8, output.written(), "error:") != null);
+    try testing.expect(std.mem.indexOf(u8, t.output.written(), "error:") != null);
 }
 
 /// Writes `script` as build.c and compiles it into the build runner.
@@ -590,71 +543,51 @@ fn prepareRunner(ctx: Context, script: []const u8) !void {
 }
 
 test "runRunner: a working script writes the description" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     try prepareRunner(ctx, @embedFile("templates/build_exe.c"));
 
-    try runRunner(ctx, Project.forTests(tmp.dir, .c));
+    try runRunner(ctx, Project.forTests(t.tmp.dir, .c));
 
-    const desc = try readDescription(ctx, Project.forTests(tmp.dir, .c));
+    const desc = try readDescription(ctx, Project.forTests(t.tmp.dir, .c));
     try testing.expectEqual(1, desc.targets.len);
     try testing.expectEqual(.executable, desc.targets[0].kind);
 }
 
 test "runRunner: a script that fails is reported" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     // NULL options: the runtime prints why (to the inherited stderr) and exits with 1.
     try prepareRunner(ctx,
         \\#include <weld/build.h>
         \\void build(weld_build* b) { weld_add_executable(b, 0); }
     );
 
-    try testing.expectError(error.AlreadyReported, runRunner(ctx, Project.forTests(tmp.dir, .c)));
+    try testing.expectError(error.AlreadyReported, runRunner(ctx, Project.forTests(t.tmp.dir, .c)));
 }
 
 test "runRunner: a script that crashes is reported" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     // `volatile` keeps the compiler from optimizing the bad write away.
     try prepareRunner(ctx,
         \\#include <weld/build.h>
         \\void build(weld_build* b) { (void)b; *(volatile int*)0 = 1; }
     );
 
-    try testing.expectError(error.AlreadyReported, runRunner(ctx, Project.forTests(tmp.dir, .c)));
-    try testing.expect(std.mem.indexOf(u8, output.written(), "build script crashed") != null);
+    try testing.expectError(error.AlreadyReported, runRunner(ctx, Project.forTests(t.tmp.dir, .c)));
+    try testing.expect(std.mem.indexOf(u8, t.output.written(), "build script crashed") != null);
 }
 
 /// Runs a build script and checks that it fails with exactly `message`. The runner is started
 /// here instead of with runRunner, which passes the script's stderr through to the terminal.
 fn expectScriptError(script: []const u8, message: []const u8) !void {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     try prepareRunner(ctx, script);
 
     const result = try std.process.run(ctx.arena, ctx.io, .{
@@ -771,14 +704,9 @@ test "runtime: a link that would make a cycle is reported" {
 }
 
 test "runtime: linking the same library twice records it once" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     try prepareRunner(ctx,
         \\#include <weld/build.h>
         \\void build(weld_build* b) {
@@ -790,25 +718,20 @@ test "runtime: linking the same library twice records it once" {
         \\    weld_executable_link(app, math);
         \\}
     );
-    try runRunner(ctx, Project.forTests(tmp.dir, .c));
+    try runRunner(ctx, Project.forTests(t.tmp.dir, .c));
 
-    const desc = try readDescription(ctx, Project.forTests(tmp.dir, .c));
+    const desc = try readDescription(ctx, Project.forTests(t.tmp.dir, .c));
     try testing.expectEqualDeep(@as([]const description.Link, &.{.{ .from = 1, .to = 0 }}), desc.links);
 }
 
 test "readDescription: reads back what the build runner wrote" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     try prepareRunner(ctx, @embedFile("templates/build_lib.c"));
-    try runRunner(ctx, Project.forTests(tmp.dir, .c));
+    try runRunner(ctx, Project.forTests(t.tmp.dir, .c));
 
-    const desc = try readDescription(ctx, Project.forTests(tmp.dir, .c));
+    const desc = try readDescription(ctx, Project.forTests(t.tmp.dir, .c));
 
     // The template is used as it is; `weld init` replaces WELD_NAME with the project's name.
     try testing.expectEqualDeep(@as([]const TextTarget, &.{
@@ -817,78 +740,58 @@ test "readDescription: reads back what the build runner wrote" {
 }
 
 test "readDescription: a different version is reported" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, "weld-out");
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, "weld-out");
     // A valid header with version 0 and four empty slices.
     const header = [_]u32{ Description.magic, 0, 0, 0, 0, 0 };
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = std.mem.asBytes(&header) });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = std.mem.asBytes(&header) });
 
-    try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(tmp.dir, .c)));
+    try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(t.tmp.dir, .c)));
     // The path comes from std.fs.path.join, so it has "\" on Windows.
     const path = try std.fs.path.join(ctx.arena, &.{ "weld-out", description_name });
     const expected = try std.fmt.allocPrint(ctx.arena, "{s} isn't a description this weld can read (WrongVersion)\n", .{path});
-    try testing.expectEqualStrings(expected, output.written());
+    try testing.expectEqualStrings(expected, t.output.written());
 }
 
 test "readDescription: an old JSON description is reported" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, "weld-out");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = "{\"version\":1,\"targets\":[],\"links\":[]}" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, "weld-out");
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = "{\"version\":1,\"targets\":[],\"links\":[]}" });
 
-    try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(tmp.dir, .c)));
+    try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(t.tmp.dir, .c)));
     const path = try std.fs.path.join(ctx.arena, &.{ "weld-out", description_name });
     const expected = try std.fmt.allocPrint(ctx.arena, "{s} isn't a description this weld can read (WrongFormat)\n", .{path});
-    try testing.expectEqualStrings(expected, output.written());
+    try testing.expectEqualStrings(expected, t.output.written());
 }
 
 test "readDescription: a file with the right sizes but a bad value is reported" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.createDirPath(testing.io, "weld-out");
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.createDirPath(testing.io, "weld-out");
     // One target, linking target 5, which doesn't exist.
     const desc: Description = try description.fromText(ctx.arena, &.{.{ .sources = &.{"src/"} }}, &.{.{ .from = 0, .to = 5 }});
     var bytes: std.Io.Writer.Allocating = .init(ctx.arena);
     try serialize.write(Description, &bytes.writer, desc);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = bytes.written() });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = bytes.written() });
 
-    try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(tmp.dir, .c)));
+    try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(t.tmp.dir, .c)));
     const path = try std.fs.path.join(ctx.arena, &.{ "weld-out", description_name });
     const expected = try std.fmt.allocPrint(ctx.arena, "{s} isn't a description this weld can read (InvalidDescription)\n", .{path});
-    try testing.expectEqualStrings(expected, output.written());
+    try testing.expectEqualStrings(expected, t.output.written());
 }
 
 test "describe: runs the build script and returns its targets" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
 
-    const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .c));
+    const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(t.tmp.dir, .c));
 
     // The template is used as it is; `weld init` replaces WELD_NAME with the project's name.
     try testing.expectEqualDeep(@as([]const TextTarget, &.{
@@ -897,17 +800,12 @@ test "describe: runs the build script and returns its targets" {
 }
 
 test "describe: a build writes the manifest, and a failed one leaves none" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    const project = Project.forTests(tmp.dir, .c);
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    const project = Project.forTests(t.tmp.dir, .c);
 
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
     _ = try describe(ctx, Home.for_tests, Zig.real_for_tests, project);
     try testing.expect(try context.fileExists(ctx, test_manifest_path));
     try testing.expect(try context.fileExists(ctx, test_description_path));
@@ -917,32 +815,27 @@ test "describe: a build writes the manifest, and a failed one leaves none" {
         \\#include <stdlib.h>
         \\void build(weld_build *b) { (void)b; exit(0); }
     ;
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = early_exit });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = early_exit });
     try testing.expectError(error.AlreadyReported, describe(ctx, Home.for_tests, Zig.real_for_tests, project));
-    try testing.expect(std.mem.indexOf(u8, output.written(), "finished without writing a description") != null);
+    try testing.expect(std.mem.indexOf(u8, t.output.written(), "finished without writing a description") != null);
     try testing.expect(!try context.fileExists(ctx, test_manifest_path));
     try testing.expect(!try context.fileExists(ctx, test_description_path));
 
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
     try expectDescribe(ctx, Home.for_tests, .built, "WELD_NAME");
     try testing.expect(try context.fileExists(ctx, test_manifest_path));
 
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "this isn't C" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = "this isn't C" });
     try testing.expectError(error.AlreadyReported, describe(ctx, Home.for_tests, Zig.real_for_tests, project));
     try testing.expect(!try context.fileExists(ctx, test_manifest_path));
 }
 
 test "describe: runs a C++ build script and returns its targets" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     // The executable leaves the standards out, so it gets the runtime's defaults.
-    try tmp.dir.writeFile(testing.io, .{
+    try t.tmp.dir.writeFile(testing.io, .{
         .sub_path = "build.cpp",
         .data =
         \\#include <weld/build.hpp>
@@ -959,7 +852,7 @@ test "describe: runs a C++ build script and returns its targets" {
         ,
     });
 
-    const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, .@"c++"));
+    const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(t.tmp.dir, .@"c++"));
 
     try testing.expectEqualDeep(@as([]const TextTarget, &.{
         .{ .kind = .executable, .name = "app", .sources = &.{"src/"}, .c_standard = .gnu17, .cpp_standard = .@"c++23" },
@@ -1015,17 +908,12 @@ const every_field_links = [_]description.Link{
 /// Runs `script` as the build script of a `language` project and checks that it declares
 /// every_field_targets and every_field_links.
 fn expectEveryField(language: Language, script: []const u8) !void {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = Project.script_names.get(language), .data = script });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = Project.script_names.get(language), .data = script });
 
-    const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(tmp.dir, language));
+    const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(t.tmp.dir, language));
 
     try testing.expectEqualDeep(@as([]const TextTarget, &every_field_targets), try description.toText(ctx.arena, desc));
     try testing.expectEqualDeep(@as([]const description.Link, &every_field_links), desc.links);
@@ -1095,36 +983,31 @@ fn expectDescribe(ctx: Context, home: Home, expected: enum { built, saved }, nam
 }
 
 test "describe: only builds again when a file's content or the command changed" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"one\"\n" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"one\"\n" });
 
     try expectDescribe(ctx, Home.for_tests, .built, "one");
     try expectDescribe(ctx, Home.for_tests, .saved, "one");
 
     // Another mtime, but the same content.
     const mtime: std.Io.Timestamp = .{ .nanoseconds = 1_000_000_000 * std.time.ns_per_s };
-    try tmp.dir.setTimestamps(testing.io, "#my name#a$$.h", .{ .modify_timestamp = .{ .new = mtime } });
+    try t.tmp.dir.setTimestamps(testing.io, "#my name#a$$.h", .{ .modify_timestamp = .{ .new = mtime } });
     try expectDescribe(ctx, Home.for_tests, .saved, "one");
 
     // A header with the same size, then the script itself.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"two\"\n" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"two\"\n" });
     try expectDescribe(ctx, Home.for_tests, .built, "two");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script ++ "#warning WELD_WARNING_PROBE\n" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script ++ "#warning WELD_WARNING_PROBE\n" });
     try expectDescribe(ctx, Home.for_tests, .built, "two");
-    try testing.expectEqual(1, std.mem.count(u8, output.written(), "warning: WELD_WARNING_PROBE"));
-    try testing.expect(std.mem.indexOf(u8, output.written(), "failed to compile") == null);
+    try testing.expectEqual(1, std.mem.count(u8, t.output.written(), "warning: WELD_WARNING_PROBE"));
+    try testing.expect(std.mem.indexOf(u8, t.output.written(), "failed to compile") == null);
 
-    output.clearRetainingCapacity();
+    t.output.clearRetainingCapacity();
     try expectDescribe(ctx, Home.for_tests, .saved, "two");
-    try testing.expectEqualStrings("", output.written());
+    try testing.expectEqualStrings("", t.output.written());
 
     // Another runtime folder, as after updating weld, changes the paths in the command.
     const other_home: Home = .{ .dir = "other-home", .runtime_dir = "other-home/runtime" };
@@ -1133,26 +1016,21 @@ test "describe: only builds again when a file's content or the command changed" 
 }
 
 test "describe: builds again when a saved file is missing or damaged" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"one\"\n" });
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = named_script });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "#my name#a$$.h", .data = "#define NAME \"one\"\n" });
     try expectDescribe(ctx, Home.for_tests, .built, "one");
 
     for ([_][]const u8{ test_description_path, test_manifest_path }) |path| {
-        try tmp.dir.deleteFile(testing.io, path);
+        try t.tmp.dir.deleteFile(testing.io, path);
         try expectDescribe(ctx, Home.for_tests, .built, "one");
 
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "damaged" });
+        try t.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "damaged" });
         try expectDescribe(ctx, Home.for_tests, .built, "one");
         try expectDescribe(ctx, Home.for_tests, .saved, "one");
     }
     // A damaged file isn't the user's problem, so nothing is printed.
-    try testing.expectEqualStrings("", output.written());
+    try testing.expectEqualStrings("", t.output.written());
 }

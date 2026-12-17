@@ -33,7 +33,7 @@ compile_commands.json now, weld build later
 3. The build runner calls the user's `build` function and writes down every target it declared.
 4. weld reads that description and does the actual work.
 
-If nothing changed since the last run, steps 2 and 3 are skipped and the saved description is used.
+If the saved description is up to date, weld skips steps 2 and 3 even if the runner was deleted.
 `describe` in `src/build_script.zig` does steps 2 and 3 and reads the description.
 
 ## Commands and errors
@@ -60,7 +60,8 @@ makes a library and `--no-git` skips git.
 3. It writes the source files, the build script, `weld.zon` and the settings for clangd, clang-format
    and clang-tidy. Except for `weld.zon`, the contents come from `src/templates/`. A file that already
    exists is never overwritten.
-4. It runs the build script once and writes `compile_commands.json`, so clangd works right away.
+4. It gets the description and writes `compile_commands.json`, so clangd works right away. This can
+   run an existing build script in the folder.
 5. It runs `git init` and writes `.gitignore`. Inside an existing repository it only writes
    `.gitignore`.
 
@@ -115,31 +116,40 @@ weld_executable *app = weld_add_executable(b, &options);
 runner. It's compiled when weld is built and embedded in the weld binary, so it never has to compile
 with the project's Zig version.
 
-A mistake in the script, like a missing name, ends it with an error message. The script runs as its
-own process, so a crash in it can't crash weld.
+A mistake in the script, like a missing name, ends it with an error message. The separate process
+isolates crashes. It doesn't sandbox the script, which runs native code with your permissions.
 
 ### Description
 
 `shared/description.zig`. What the build script declared: the targets, and which target links which.
 
 Sources are stored as written, for example `"src/"`. weld looks up the files itself
-(`src/paths.zig`), so adding a file doesn't mean running the script again.
+(`src/paths.zig`), so adding a file doesn't mean running the script again. When scanning the project
+root, weld skips the build script, `weld-out` and `.git`. Nested paths like `src/build.c` and files
+named explicitly in `sources` are still included.
 
-### Manifest
+### Manifest and build script cache
 
-`src/Manifest.zig`. What weld built last time, and from which files. It's how weld knows that nothing
-changed. An output is built again if its command or one of its files changed. For now the only output
-is the build runner, and later every object file will be one too.
+`src/Manifest.zig`. weld caches the description the build script produced. The manifest tracks the
+compiler command and the files listed in the compiler's depfile, `weld-out/build-runner.d`. The
+command hash covers the paths to Zig and the runtime, so it changes with the Zig version or the
+runtime hash.
 
-- If a file has another size, it changed. If only its modification time is different, weld compares a
-  hash of the content, so saving a file without changing it doesn't cause a rebuild. If both are the
-  same, weld doesn't read the file.
-- A file that changed less than 2 seconds before weld checked it is always hashed on the next run.
-  Some file systems store times in steps of 2 seconds, so a second edit could keep the same time.
-- The old manifest is deleted before a build and the new one is written last. After a failed build
-  there is no manifest, so the next run builds again.
-- The manifest also isn't written if a file changed during the build, because the output may be built
-  from its old content.
+- A missing file or a different size means the file changed. For a file of the same size, weld checks
+  the later of its modification time (`mtime`) and status change time (`ctime`). Replacing a file can
+  preserve its `mtime`.
+- If the saved timestamp matches, weld skips reading the file. Otherwise it compares content hashes
+  so a change to metadata alone doesn't cause a rebuild.
+- Some file systems round timestamps to 2 seconds. For a timestamp less than 2 seconds old, weld
+  stores zero so it checks the content again next time.
+- Before rebuilding, weld deletes the old manifest first, then the description. It writes the new
+  manifest only after reading a valid description. If any input's timestamp is at or after the start
+  of the build, weld skips writing the manifest. Coarse timestamps can still hide quick edits.
+
+The same tracked inputs should always give the same description. weld doesn't track environment
+variables read with `getenv` or files the script opens itself. A new optional header can also go
+unnoticed if it wasn't in the last depfile. Delete `weld-out/manifest` to force weld to regenerate
+the description the next time it needs one.
 
 ### Binary format
 
@@ -169,7 +179,8 @@ Step 4 is in `src/FileUpdate.zig`, which can be used for other files too.
 
 Zig's own flags are the paths of its libc and libc++ headers and some defines. `src/zig_flags.zig` gets
 them from a dry run of `zig cc` and `zig c++` and saves them in weld's home. Zig is only asked again if
-its version, its location or the target changes.
+its version, its location or the target changes. weld passes the same explicit host target to these
+dry runs and to the compiler when building the runner.
 
 ## Files on disk
 

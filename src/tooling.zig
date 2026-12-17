@@ -354,27 +354,22 @@ test "extractZip: extracts every file" {
 }
 
 test "ensureZigIsInstalled: does nothing when this Zig version is already installed" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer output.deinit();
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     const zig = Zig.fake_for_tests;
 
     // fake_for_tests is a relative path, so the fake executable lands inside tmp. It makes the
     // version folder non-empty: if installZig ran anyway, its final rename onto this folder
     // would fail.
-    try tmp.dir.createDirPath(std.testing.io, zig.dir);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = zig.exe, .data = "installed" });
+    try t.tmp.dir.createDirPath(std.testing.io, zig.dir);
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = zig.exe, .data = "installed" });
 
     try std.testing.expect(!try ensureZigIsInstalled(ctx, zig));
 
     var buffer: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("installed", try tmp.dir.readFile(std.testing.io, zig.exe, &buffer));
-    try std.testing.expectEqualStrings("", output.written());
+    try std.testing.expectEqualStrings("installed", try t.tmp.dir.readFile(std.testing.io, zig.exe, &buffer));
+    try std.testing.expectEqualStrings("", t.output.written());
 }
 
 test "parseCommand: valid arguments" {

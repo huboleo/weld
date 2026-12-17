@@ -281,14 +281,9 @@ test "parse: output without a compile command is an error" {
 }
 
 test "get: runs Zig and returns the target and Zig's own headers" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
 
     const lib_dir = Zig.real_for_tests.lib_dir;
     const builtin_headers = try std.fs.path.join(ctx.arena, &.{ lib_dir, "include" });
@@ -313,9 +308,9 @@ test "get: runs Zig and returns the target and Zig's own headers" {
     }
 
     // The dry run's empty .o never reached the folder weld runs in, and the probe folder is gone.
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "probe.o", .{}));
+    try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(testing.io, "probe.o", .{}));
     const probe_dir = try std.fs.path.join(ctx.arena, &.{ Home.for_tests.dir, probe_name });
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, probe_dir, .{}));
+    try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(testing.io, probe_dir, .{}));
 }
 
 /// Writes a cache file into Home.for_tests for the default Zig and the host, with `lib_dir` in
@@ -335,14 +330,9 @@ fn writeTestCache(ctx: Context, lib_dir: []const u8) !void {
 }
 
 test "get: a cache for the same Zig and target is used, and Zig isn't asked" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     try writeTestCache(ctx, Zig.real_for_tests.lib_dir);
 
     const flags = try get(ctx, Home.for_tests, Zig.real_for_tests);
@@ -353,14 +343,9 @@ test "get: a cache for the same Zig and target is used, and Zig isn't asked" {
 }
 
 test "get: a cache for a Zig installed elsewhere is replaced" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var output: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer output.deinit();
-    var ctx = context.testContext(tmp.dir, &output.writer);
-    ctx.arena = arena.allocator();
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
     // The same version, but another lib_dir: e.g. Homebrew's Zig and weld's own download.
     try writeTestCache(ctx, "/somewhere/else/lib");
 
