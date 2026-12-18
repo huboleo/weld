@@ -8,6 +8,7 @@ const tooling = @import("tooling.zig");
 const Home = @import("Home.zig");
 const Zig = @import("Zig.zig");
 const Project = @import("Project.zig");
+const Config = @import("Config.zig");
 const Context = context.Context;
 const Language = Project.Language;
 const fileExists = context.fileExists;
@@ -77,9 +78,10 @@ pub fn run(ctx: Context, args: []const [:0]const u8) !void {
     };
 
     // After the checks, so a mistyped init never touches weld's home or downloads anything.
+    const config = try Config.load(ctx);
     const home = try Home.resolve(ctx);
     const zig = try Zig.init(ctx.arena, home, Zig.default_release);
-    try create(ctx, home, zig, .{ .options = options, .name = project_name, .ident = ident });
+    try create(ctx, home, zig, config, .{ .options = options, .name = project_name, .ident = ident });
 }
 
 /// What run has checked, and create writes.
@@ -91,9 +93,10 @@ const NewProject = struct {
 };
 
 /// Writes the new project and runs its build script once. Checks nothing: run has done that.
-fn create(ctx: Context, home: Home, zig: Zig, new_project: NewProject) !void {
+fn create(ctx: Context, home: Home, zig: Zig, config: Config, new_project: NewProject) !void {
     // init runs the new build script with Zig. Before the first file, so a failed download leaves
     // nothing behind.
+    // NOTE: rethink if zig should be installed by default on init, even when clangd is disabled.
     _ = try tooling.ensureZigIsInstalled(ctx, zig);
 
     switch (new_project.options.project_type) {
@@ -144,17 +147,19 @@ fn create(ctx: Context, home: Home, zig: Zig, new_project: NewProject) !void {
     try writeBuildScript(ctx, new_project.options.language, new_project.options.project_type, new_project.name);
     try writeWeldZon(ctx);
 
-    try writeClangd(ctx);
-    try writeClangFormat(ctx, new_project.options.language);
-    try writeClangTidy(ctx);
+    if (config.clangd) try writeClangd(ctx);
+    if (config.clang_format) try writeClangFormat(ctx, new_project.options.language);
+    if (config.clang_tidy) try writeClangTidy(ctx);
 
     // Runs the new build script once, so clangd works in the project right away. find reads back
     // the weld.zon and build script just written.
-    const project = try Project.find(ctx);
-    defer project.close(ctx.io);
-    const desc = try build_script.describe(ctx, home, zig, project);
-    try compile_commands.write(ctx, home, project, desc, try zig_flags.get(ctx, home, zig));
-    try ctx.out.print("weld-out/compile_commands.json is up to date\n", .{});
+    if (config.clangd) {
+        const project = try Project.find(ctx);
+        defer project.close(ctx.io);
+        const desc = try build_script.describe(ctx, home, zig, project);
+        try compile_commands.write(ctx, home, project, desc, try zig_flags.get(ctx, home, zig));
+        try ctx.out.print("weld-out/compile_commands.json is up to date\n", .{});
+    }
 
     if (new_project.options.git) {
         try initGit(ctx);
@@ -665,7 +670,7 @@ test "create: a C library project gets a filled header and source" {
     ctx.arena = arena.allocator();
 
     // What run gives create for `weld init c --lib --no-git` in a folder named my-lib.
-    try create(ctx, Home.for_tests, Zig.real_for_tests, .{
+    try create(ctx, Home.for_tests, Zig.real_for_tests, .{}, .{
         .options = .{ .language = .c, .project_type = .library, .git = false },
         .name = "my-lib",
         .ident = "my_lib",
@@ -703,6 +708,35 @@ test "create: a C library project gets a filled header and source" {
     // Zig's flags reached the entries, so clangd reads them with Zig's headers.
     try testing.expect(std.mem.indexOf(u8, commands, "\"--target=") != null);
     try testing.expect(std.mem.indexOf(u8, commands, "\"-nostdlibinc\"") != null);
+}
+
+test "create: disabling clangd skips the build script and keeps the other tools independent" {
+    for ([_]Config{
+        .{ .clangd = false, .clang_format = false },
+        .{ .clangd = false, .clang_tidy = false },
+    }) |config| {
+        var t: context.TestContext = .init();
+        defer t.deinit();
+        const ctx = t.context();
+
+        // Zig must look installed, but init shouldn't invoke it without clangd.
+        const zig = Zig.fake_for_tests;
+        try t.tmp.dir.createDirPath(ctx.io, zig.dir);
+        try t.tmp.dir.writeFile(ctx.io, .{ .sub_path = zig.exe, .data = "" });
+
+        try create(ctx, Home.for_tests, zig, config, .{
+            .options = .{ .language = .c, .git = false },
+            .name = "app",
+            .ident = null,
+        });
+
+        try testing.expect(try fileExists(ctx, "build.c"));
+        try testing.expect(!try fileExists(ctx, ".clangd"));
+        try testing.expect(!try fileExists(ctx, "weld-out/compile_commands.json"));
+        try testing.expectEqual(config.clang_format, try fileExists(ctx, ".clang-format"));
+        try testing.expectEqual(config.clang_tidy, try fileExists(ctx, ".clang-tidy"));
+        try testing.expect(std.mem.indexOf(u8, t.output.written(), "compile_commands.json") == null);
+    }
 }
 
 test "run: a library name starting with a digit creates nothing" {

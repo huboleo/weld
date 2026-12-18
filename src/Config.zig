@@ -27,12 +27,25 @@ pub fn load(ctx: Context) !Config {
 
     const content = ctx.cwd.readFile(ctx.io, config_path, &buffer) catch |err| switch (err) {
         error.FileNotFound => return .{},
-        else => return err,
+        error.Canceled => return err,
+        else => {
+            const reason = switch (err) {
+                error.AccessDenied, error.PermissionDenied => "permission denied",
+                error.IsDir => "expected a file, found a directory",
+                error.NotDir => "a parent path is not a directory",
+                else => @errorName(err),
+            };
+            try ctx.err.print("{s}: can't read config file ({s})\n", .{ config_path, reason });
+            return error.AlreadyReported;
+        },
     };
 
-    if (content.len > max_buffer_size) return error.ConfigFileTooLarge;
+    if (content.len > max_buffer_size) {
+        try ctx.err.print("{s}: config file exceeds the {d}-byte limit\n", .{ config_path, max_buffer_size });
+        return error.AlreadyReported;
+    }
 
-    return parse(content);
+    return parse(ctx, config_path, content);
 }
 
 const Key = enum {
@@ -49,29 +62,47 @@ const Key = enum {
 /// clangd = false
 /// #This is a comment
 /// clang-tidy = true
-fn parse(file_content: []const u8) error{InvalidConfig}!Config {
+fn parse(ctx: Context, path: []const u8, file_content: []const u8) !Config {
     var lines = std.mem.splitScalar(u8, file_content, '\n');
+    var line_number: u32 = 0;
 
     var conf: Config = .{};
 
     while (lines.next()) |raw_line| {
+        line_number += 1;
         const line = std.mem.trim(u8, raw_line, &std.ascii.whitespace);
 
         if (line.len == 0 or line[0] == '#') continue;
 
-        const raw_key, const raw_value = std.mem.cutScalar(u8, line, '=') orelse return error.InvalidConfig;
+        const raw_key, const raw_value = std.mem.cutScalar(u8, line, '=') orelse {
+            try ctx.err.print("{s}:{d}: expected '=' after the setting name\n", .{ path, line_number });
+            return error.AlreadyReported;
+        };
 
         const key = std.mem.trim(u8, raw_key, &std.ascii.whitespace);
         const value = std.mem.trim(u8, raw_value, &std.ascii.whitespace);
+
+        if (key.len == 0) {
+            try ctx.err.print("{s}:{d}: missing setting name before '='\n", .{ path, line_number });
+            return error.AlreadyReported;
+        }
+        const option = std.meta.stringToEnum(Key, key) orelse {
+            try ctx.err.print("{s}:{d}: unknown setting \"{f}\". Use clangd, clang-format or clang-tidy\n", .{
+                path, line_number, std.zig.fmtString(key),
+            });
+            return error.AlreadyReported;
+        };
 
         const enabled = if (std.mem.eql(u8, value, "true"))
             true
         else if (std.mem.eql(u8, value, "false"))
             false
-        else
-            return error.InvalidConfig;
-
-        const option = std.meta.stringToEnum(Key, key) orelse return error.InvalidConfig;
+        else {
+            try ctx.err.print("{s}:{d}: expected true or false for '{s}', found \"{f}\"\n", .{
+                path, line_number, key, std.zig.fmtString(value),
+            });
+            return error.AlreadyReported;
+        };
 
         switch (option) {
             .clangd => conf.clangd = enabled,
@@ -118,23 +149,36 @@ fn configPath(ctx: Context) !?[]const u8 {
 const testing = std.testing;
 
 test "parse: omitted tools stay enabled and the last value wins" {
-    const defaults = try parse("");
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+
+    const defaults = try parse(ctx, "config", "");
     try testing.expect(defaults.clangd and defaults.clang_tidy and defaults.clang_format);
 
-    const config = try parse("  # tools\r\n\r\n\tclangd = false \r\nclang-format=false\r\nclang-format = true");
+    const config = try parse(ctx, "config", "  # tools\r\n\r\n\tclangd = false \r\nclang-format=false\r\nclang-format = true");
     try testing.expectEqualDeep(Config{ .clangd = false }, config);
-    try testing.expectEqualDeep(Config{ .clang_format = false }, try parse("clang-format=false"));
+    try testing.expectEqualDeep(Config{ .clang_format = false }, try parse(ctx, "config", "clang-format=false"));
 }
 
-test "parse: malformed lines, unknown keys and invalid values are errors" {
-    for ([_][]const u8{
-        "clangd",
-        "clangd =\nfalse",
-        "clangd = true=false",
-        "clangd = False",
-        "clangd = false\nunknown = true",
-    }) |input| {
-        try testing.expectError(error.InvalidConfig, parse(input));
+test "parse: reports the file, line and reason for the first error" {
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+
+    const cases = [_][2][]const u8{
+        .{ "clangd", "expected '=' after the setting name" },
+        .{ "=true", "missing setting name before '='" },
+        .{ "unknown = true", "unknown setting \"unknown\". Use clangd, clang-format or clang-tidy" },
+        .{ "clangd =\nfalse", "expected true or false for 'clangd', found \"\"" },
+        .{ "clangd = true=false", "expected true or false for 'clangd', found \"true=false\"" },
+        .{ "clangd = False", "expected true or false for 'clangd', found \"False\"" },
+    };
+    inline for (cases) |case| {
+        t.output.clearRetainingCapacity();
+        const input = "# tools\r\n\r\nclang-tidy = false\r\n" ++ case[0];
+        try testing.expectError(error.AlreadyReported, parse(ctx, "my-config", input));
+        try testing.expectEqualStrings("my-config:4: " ++ case[1] ++ "\n", t.output.written());
     }
 }
 
@@ -186,5 +230,8 @@ test "load: missing file uses defaults, accepts 4096 bytes and rejects 4097" {
     try testing.expectEqualDeep(Config{ .clang_tidy = false }, try load(ctx));
 
     try ctx.cwd.writeFile(ctx.io, .{ .sub_path = "weld/config", .data = &bytes });
-    try testing.expectError(error.ConfigFileTooLarge, load(ctx));
+    try testing.expectError(error.AlreadyReported, load(ctx));
+    const path = try std.fs.path.join(ctx.arena, &.{ dir, "weld", "config" });
+    const expected = try std.fmt.allocPrint(ctx.arena, "{s}: config file exceeds the 4096-byte limit\n", .{path});
+    try testing.expectEqualStrings(expected, t.output.written());
 }
