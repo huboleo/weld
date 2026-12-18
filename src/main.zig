@@ -44,6 +44,7 @@ test {
     _ = @import("tooling.zig");
     _ = @import("Zig.zig");
     _ = @import("Home.zig");
+    _ = @import("Config.zig");
     _ = @import("Project.zig");
     _ = @import("FileUpdate.zig");
     _ = @import("Manifest.zig");
