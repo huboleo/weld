@@ -42,7 +42,7 @@ const Build = struct {
     arena: std.mem.Allocator,
     table: StringTable = .{},
     targets: std.ArrayList(description.Target) = .empty,
-    links: std.ArrayList(description.Link) = .empty,
+    libraries: std.ArrayList(std.ArrayList(u32)) = .empty,
 };
 
 /// What a script's `weld_executable*` and `weld_library*` point to: a target, by its position in
@@ -107,7 +107,12 @@ fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
 }
 
 /// Writes the description to `path` in the binary format, replacing any old file.
-fn writeDescription(io: std.Io, path: []const u8, b: *const Build) !void {
+fn writeDescription(io: std.Io, path: []const u8, b: *Build) !void {
+    // Links from different targets can be interleaved until build() returns.
+    for (b.targets.items, b.libraries.items) |*target, libraries| {
+        target.libraries = try b.table.addList(b.arena, libraries.items);
+    }
+
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
 
@@ -117,7 +122,6 @@ fn writeDescription(io: std.Io, path: []const u8, b: *const Build) !void {
         .string_bytes = b.table.bytes.items,
         .lists = b.table.lists.items,
         .targets = b.targets.items,
-        .links = b.links.items,
     }) catch return file_writer.err.?;
 }
 
@@ -163,10 +167,12 @@ fn addTarget(b: *Build, options: Options) !*Handle {
                 .sources = try b.table.addStringList(b.arena, sources),
                 .includes = try b.table.addStringList(b.arena, includes),
                 .public_includes = try b.table.addStringList(b.arena, public_includes),
+                .libraries = undefined, // Filled in by writeDescription.
                 .c_standard = c_standard,
                 .cpp_standard = cpp_standard,
             });
 
+            try b.libraries.append(b.arena, .empty);
             const handle = try b.arena.create(Handle);
             handle.* = .{ .build = b, .index = @intCast(b.targets.items.len - 1) };
             return handle;
@@ -210,16 +216,19 @@ fn link(comptime kind: description.Target.Kind, maybe_target: ?*Handle, maybe_li
     if (target.index == lib.index) {
         fail("{s}(\"{s}\"): a library can't link itself", .{ function, target_name });
     }
-    var visited: std.bit_set.Dynamic = try .initEmpty(b.arena, b.targets.items.len);
-    if (reaches(b, lib.index, target.index, &visited)) {
-        fail("{s}(\"{s}\"): \"{s}\" already links \"{s}\", directly or through other libraries, so this link would make a cycle", .{ function, target_name, lib_name, target_name });
-    }
 
-    // Already linked: a second call adds nothing, so it's ignored.
-    for (b.links.items) |existing| {
-        if (existing.from == target.index and existing.to == lib.index) return;
+    const libraries = &b.libraries.items[target.index];
+    if (std.mem.findScalar(u32, libraries.items, lib.index) != null) return;
+
+    // Nothing can link an executable, so it can't be part of a cycle.
+    if (kind == .library) {
+        var visited: std.bit_set.Dynamic = try .initEmpty(b.arena, b.targets.items.len);
+        defer visited.deinit(b.arena);
+        if (reaches(b, lib.index, target.index, &visited)) {
+            fail("{s}(\"{s}\"): \"{s}\" already links \"{s}\", directly or through other libraries, so this link would make a cycle", .{ function, target_name, lib_name, target_name });
+        }
     }
-    try b.links.append(b.arena, .{ .from = target.index, .to = lib.index });
+    try libraries.append(b.arena, lib.index);
 }
 
 /// Whether `to` can be reached from `from` by following links. `visited` marks the targets
@@ -229,8 +238,8 @@ fn reaches(b: *const Build, from: u32, to: u32, visited: *std.bit_set.Dynamic) b
     if (visited.isSet(from)) return false;
     visited.set(from);
 
-    for (b.links.items) |existing| {
-        if (existing.from == from and reaches(b, existing.to, to, visited)) return true;
+    for (b.libraries.items[from].items) |library| {
+        if (reaches(b, library, to, visited)) return true;
     }
     return false;
 }

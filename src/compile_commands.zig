@@ -119,11 +119,11 @@ fn linkedIncludes(arena: std.mem.Allocator, desc: Description, index: u32) ![]co
     var next: usize = 0;
     while (next < queue.items.len) : (next += 1) {
         const from = queue.items[next];
-        for (desc.links) |link| {
-            if (link.from != from or visited.isSet(link.to)) continue;
-            visited.set(link.to);
-            try queue.append(arena, link.to);
-            try includes.appendSlice(arena, try desc.strings(arena, desc.targets[link.to].public_includes));
+        for (desc.targets[from].libraries.slice(desc.lists)) |library| {
+            if (visited.isSet(library)) continue;
+            visited.set(library);
+            try queue.append(arena, library);
+            try includes.appendSlice(arena, try desc.strings(arena, desc.targets[library].public_includes));
         }
     }
 
@@ -187,7 +187,7 @@ fn testTarget(sources: []const []const u8, includes: []const []const u8) TextTar
 
 /// Checks the arguments `write` gives the first file of `targets[0]`. The targets' sources are
 /// created first, empty: a path ending in `/` as a folder, any other as a file.
-fn expectArguments(expected: []const []const u8, targets: []const TextTarget, links: []const description.Link) !void {
+fn expectArguments(expected: []const []const u8, targets: []const TextTarget) !void {
     var t: context.TestContext = .init();
     defer t.deinit();
     const ctx = t.context();
@@ -202,7 +202,7 @@ fn expectArguments(expected: []const []const u8, targets: []const TextTarget, li
         }
     }
 
-    try write(ctx, Home.for_tests, Project.forTests(t.tmp.dir, .c), try description.fromText(ctx.arena, targets, links), no_zig_flags);
+    try write(ctx, Home.for_tests, Project.forTests(t.tmp.dir, .c), try description.fromText(ctx.arena, targets), no_zig_flags);
 
     const json = try t.tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
     const entries = try std.json.parseFromSliceLeaky([]const Entry, ctx.arena, json, .{});
@@ -216,33 +216,31 @@ const no_zig_flags: ZigFlags = .{ .c_files = &.{}, .cpp_files = &.{} };
 const test_zig_flags: ZigFlags = .{ .c_files = &.{"--zig-c"}, .cpp_files = &.{"--zig-cpp"} };
 
 test "write: C files use clang, C++ files clang++" {
-    try expectArguments(&.{ "clang", "-std=gnu17", "-c", "main.c" }, &.{testTarget(&.{"main.c"}, &.{})}, &.{});
-    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cc" }, &.{testTarget(&.{"main.cc"}, &.{})}, &.{});
-    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cpp" }, &.{testTarget(&.{"main.cpp"}, &.{})}, &.{});
-    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cxx" }, &.{testTarget(&.{"main.cxx"}, &.{})}, &.{});
-    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.c++" }, &.{testTarget(&.{"main.c++"}, &.{})}, &.{});
+    try expectArguments(&.{ "clang", "-std=gnu17", "-c", "main.c" }, &.{testTarget(&.{"main.c"}, &.{})});
+    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cc" }, &.{testTarget(&.{"main.cc"}, &.{})});
+    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cpp" }, &.{testTarget(&.{"main.cpp"}, &.{})});
+    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.cxx" }, &.{testTarget(&.{"main.cxx"}, &.{})});
+    try expectArguments(&.{ "clang++", "-std=c++23", "-c", "main.c++" }, &.{testTarget(&.{"main.c++"}, &.{})});
 }
 
 test "write: the standards come from the target" {
     var target = testTarget(&.{"main.c"}, &.{});
     target.c_standard = .c11;
     target.cpp_standard = .@"c++20";
-    try expectArguments(&.{ "clang", "-std=c11", "-c", "main.c" }, &.{target}, &.{});
+    try expectArguments(&.{ "clang", "-std=c11", "-c", "main.c" }, &.{target});
 
     target.sources = &.{"main.cpp"};
-    try expectArguments(&.{ "clang++", "-std=c++20", "-c", "main.cpp" }, &.{target}, &.{});
+    try expectArguments(&.{ "clang++", "-std=c++20", "-c", "main.cpp" }, &.{target});
 }
 
 test "write: every include gets its own -I, in order" {
     try expectArguments(
         &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "include/" },
         &.{testTarget(&.{"main.c"}, &.{"include/"})},
-        &.{},
     );
     try expectArguments(
         &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "include/", "-I", "deps/json/" },
         &.{testTarget(&.{"main.c"}, &.{ "include/", "deps/json/" })},
-        &.{},
     );
 }
 
@@ -253,39 +251,33 @@ test "write: a target's own public includes get -I too, after its includes" {
     try expectArguments(
         &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "internal/", "-I", "include/" },
         &.{target},
-        &.{},
     );
 }
 
 test "write: linked libraries' includes come after the target's own" {
     var app = testTarget(&.{"main.c"}, &.{"internal/"});
+    app.libraries = &.{1};
     app.public_includes = &.{"include/"};
     // A library without sources: only its public includes matter here.
     var shapes = testTarget(&.{}, &.{});
+    shapes.kind = .library;
     shapes.public_includes = &.{"shapes/include/"};
 
     try expectArguments(
         &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "internal/", "-I", "include/", "-I", "shapes/include/" },
         &.{ app, shapes },
-        &.{.{ .from = 0, .to = 1 }},
     );
 }
 
 test "linkedIncludes: follows links through the chain, and counts every library once" {
     // app links shapes and ui, which both link math: math is reached twice, but listed once.
-    const includes = [_][]const u8{ "app/", "shapes/", "ui/", "math/" };
-    var targets: [4]TextTarget = undefined;
-    for (&targets, 0..) |*target, i| {
-        target.* = testTarget(&.{}, &.{});
-        target.public_includes = includes[i .. i + 1];
-    }
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const desc: Description = try description.fromText(arena.allocator(), &targets, &.{
-        .{ .from = 0, .to = 1 },
-        .{ .from = 0, .to = 2 },
-        .{ .from = 1, .to = 3 },
-        .{ .from = 2, .to = 3 },
+    const desc = try description.fromText(arena.allocator(), &.{
+        .{ .libraries = &.{ 2, 1 } },
+        .{ .kind = .library, .public_includes = &.{"ui/"}, .libraries = &.{3} },
+        .{ .kind = .library, .public_includes = &.{"shapes/"}, .libraries = &.{3} },
+        .{ .kind = .library, .public_includes = &.{"math/"} },
     });
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "shapes/", "ui/", "math/" }), try linkedIncludes(arena.allocator(), desc, 0));
@@ -299,7 +291,6 @@ test "write: every source directory gets its own -iquote, after the includes" {
     try expectArguments(
         &.{ "clang", "-std=gnu17", "-c", "main.c", "-I", "include/", "-iquote", "src", "-iquote", "lib" },
         &.{testTarget(&.{ "main.c", "src/", "lib/" }, &.{"include/"})},
-        &.{},
     );
 }
 
@@ -327,7 +318,7 @@ test "write: one entry for every file of every target" {
     try write(ctx, Home.for_tests, project, try description.fromText(ctx.arena, &.{
         testTarget(&.{"src/"}, &.{"include/"}),
         testTarget(&.{"net/"}, &.{}),
-    }, &.{}), test_zig_flags);
+    }), test_zig_flags);
 
     // The path is spelled out because clangd only finds a file with exactly this name.
     const json = try tmp.dir.readFileAlloc(testing.io, "weld-out/compile_commands.json", ctx.arena, .unlimited);
@@ -355,7 +346,7 @@ test "write: a build.cpp gets clang++ and C++23" {
     try t.tmp.dir.createDirPath(testing.io, "weld-out");
 
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.cpp", .data = "" });
-    const desc = try description.fromText(ctx.arena, &.{testTarget(&.{"."}, &.{})}, &.{});
+    const desc = try description.fromText(ctx.arena, &.{testTarget(&.{"."}, &.{})});
     try write(ctx, Home.for_tests, Project.forTests(t.tmp.dir, .@"c++"), desc, test_zig_flags);
 
     const json = try t.tmp.dir.readFileAlloc(testing.io, compile_commands_path, ctx.arena, .unlimited);
@@ -376,7 +367,7 @@ test "write: the same content keeps the file, a new source replaces it" {
     try t.tmp.dir.createDirPath(testing.io, "weld-out");
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "main.c", .data = "" });
     const project = Project.forTests(t.tmp.dir, .c);
-    const no_targets: Description = try description.fromText(ctx.arena, &.{}, &.{});
+    const no_targets: Description = try description.fromText(ctx.arena, &.{});
 
     try write(ctx, Home.for_tests, project, no_targets, test_zig_flags);
     // Set far in the past, so any write, even one in the same clock tick, changes it.
@@ -386,7 +377,7 @@ test "write: the same content keeps the file, a new source replaces it" {
     try write(ctx, Home.for_tests, project, no_targets, test_zig_flags);
     try testing.expectEqual(old_mtime, (try t.tmp.dir.statFile(testing.io, compile_commands_path, .{})).mtime);
 
-    try write(ctx, Home.for_tests, project, try description.fromText(ctx.arena, &.{testTarget(&.{"main.c"}, &.{})}, &.{}), test_zig_flags);
+    try write(ctx, Home.for_tests, project, try description.fromText(ctx.arena, &.{testTarget(&.{"main.c"}, &.{})}), test_zig_flags);
     try testing.expect(!std.meta.eql(old_mtime, (try t.tmp.dir.statFile(testing.io, compile_commands_path, .{})).mtime));
 }
 
@@ -396,7 +387,7 @@ test "write: a missing source is reported and no file is written" {
     const ctx = t.context();
     try t.tmp.dir.createDirPath(testing.io, "weld-out");
 
-    try testing.expectError(error.AlreadyReported, write(ctx, Home.for_tests, Project.forTests(t.tmp.dir, .c), try description.fromText(ctx.arena, &.{testTarget(&.{"src/"}, &.{})}, &.{}), test_zig_flags));
+    try testing.expectError(error.AlreadyReported, write(ctx, Home.for_tests, Project.forTests(t.tmp.dir, .c), try description.fromText(ctx.arena, &.{testTarget(&.{"src/"}, &.{})}), test_zig_flags));
 
     try testing.expectEqualStrings("source 'src/' not found\n", t.output.written());
     try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(testing.io, compile_commands_path, .{}));

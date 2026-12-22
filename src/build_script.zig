@@ -703,7 +703,7 @@ test "runtime: a link that would make a cycle is reported" {
     , "weld_library_link(\"math\"): \"shapes\" already links \"math\", directly or through other libraries, so this link would make a cycle\n");
 }
 
-test "runtime: linking the same library twice records it once" {
+test "runtime: each target keeps its libraries in call order without duplicates" {
     var t: context.TestContext = .init();
     defer t.deinit();
     const ctx = t.context();
@@ -712,16 +712,21 @@ test "runtime: linking the same library twice records it once" {
         \\void build(weld_build* b) {
         \\    weld_library_options m = { .name = "math", .sources = WELD_LIST("math/") };
         \\    weld_library* math = weld_add_library(b, &m);
+        \\    weld_library_options s = { .name = "shapes", .sources = WELD_LIST("shapes/") };
+        \\    weld_library* shapes = weld_add_library(b, &s);
         \\    weld_executable_options a = { .name = "app", .sources = WELD_LIST("src/") };
         \\    weld_executable* app = weld_add_executable(b, &a);
+        \\    weld_executable_link(app, shapes);
+        \\    weld_library_link(shapes, math);
         \\    weld_executable_link(app, math);
-        \\    weld_executable_link(app, math);
+        \\    weld_executable_link(app, shapes);
         \\}
     );
     try runRunner(ctx, Project.forTests(t.tmp.dir, .c));
 
     const desc = try readDescription(ctx, Project.forTests(t.tmp.dir, .c));
-    try testing.expectEqualDeep(@as([]const description.Link, &.{.{ .from = 1, .to = 0 }}), desc.links);
+    try testing.expectEqualSlices(u32, &.{0}, desc.targets[1].libraries.slice(desc.lists));
+    try testing.expectEqualSlices(u32, &.{ 1, 0 }, desc.targets[2].libraries.slice(desc.lists));
 }
 
 test "readDescription: reads back what the build runner wrote" {
@@ -774,7 +779,7 @@ test "readDescription: a file with the right sizes but a bad value is reported" 
     const ctx = t.context();
     try t.tmp.dir.createDirPath(testing.io, "weld-out");
     // One target, linking target 5, which doesn't exist.
-    const desc: Description = try description.fromText(ctx.arena, &.{.{ .sources = &.{"src/"} }}, &.{.{ .from = 0, .to = 5 }});
+    const desc: Description = try description.fromText(ctx.arena, &.{.{ .sources = &.{"src/"}, .libraries = &.{5} }});
     var bytes: std.Io.Writer.Allocating = .init(ctx.arena);
     try serialize.write(Description, &bytes.writer, desc);
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = bytes.written() });
@@ -872,6 +877,7 @@ const every_field_targets = [_]TextTarget{
     .{
         .kind = .executable,
         .name = "tool",
+        .libraries = &.{1},
         .sources = &.{ "tool/", "extra/tool_main.c" },
         .includes = &.{ "tool/include/", "shared/" },
         .public_includes = &.{},
@@ -881,6 +887,7 @@ const every_field_targets = [_]TextTarget{
     .{
         .kind = .library,
         .name = "shapes",
+        .libraries = &.{2},
         .sources = &.{ "lib/", "extra/circle.c", "extra/square.c" },
         .includes = &.{ "include/", "third_party/" },
         .public_includes = &.{ "api/", "shapes/include/" },
@@ -898,15 +905,8 @@ const every_field_targets = [_]TextTarget{
     },
 };
 
-/// The links every_field.c and every_field.cpp make, in the order they make them: shapes links
-/// math, then tool links shapes.
-const every_field_links = [_]description.Link{
-    .{ .from = 1, .to = 2 },
-    .{ .from = 0, .to = 1 },
-};
-
 /// Runs `script` as the build script of a `language` project and checks that it declares
-/// every_field_targets and every_field_links.
+/// every_field_targets.
 fn expectEveryField(language: Language, script: []const u8) !void {
     var t: context.TestContext = .init();
     defer t.deinit();
@@ -916,7 +916,6 @@ fn expectEveryField(language: Language, script: []const u8) !void {
     const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(t.tmp.dir, language));
 
     try testing.expectEqualDeep(@as([]const TextTarget, &every_field_targets), try description.toText(ctx.arena, desc));
-    try testing.expectEqualDeep(@as([]const description.Link, &every_field_links), desc.links);
 }
 
 test "describe: every field of every weld_* call reaches the description, from C" {

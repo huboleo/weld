@@ -9,13 +9,12 @@ const List = serialize.StringTable.List;
 pub const Description = struct {
     /// The file's first 4 bytes, "wdsc" (weld description).
     pub const magic: u32 = @bitCast(@as([4]u8, "wdsc".*));
-    /// Bumped when the layout changes, so weld reruns the script instead of misreading the file.
+    /// Stays at 1 until release. A new runtime invalidates the cached description.
     pub const version: u32 = 1;
 
     string_bytes: []const u8,
     lists: []const u32,
     targets: []const Target,
-    links: []const Link,
 
     pub fn strings(desc: Description, arena: std.mem.Allocator, list: List) ![]const []const u8 {
         const positions = list.slice(desc.lists);
@@ -42,39 +41,30 @@ pub const Description = struct {
             return error.InvalidDescription;
         }
 
-        // Every position points inside its array: names and list items into `string_bytes`, lists
-        // into `lists`, with all their items.
         for (desc.targets) |target| {
             if (@backingInt(target.name) >= desc.string_bytes.len) return error.InvalidDescription;
 
-            for ([_]List{ target.sources, target.includes, target.public_includes }) |list| {
-                const start = @backingInt(list);
-                if (start >= desc.lists.len) return error.InvalidDescription;
-                // The length, then that many items, must fit in what's left after `start`.
-                if (desc.lists[start] > desc.lists.len - start - 1) return error.InvalidDescription;
-
-                for (list.slice(desc.lists)) |position| {
-                    if (position >= desc.string_bytes.len) return error.InvalidDescription;
-                }
-            }
+            try desc.checkList(target.sources, desc.string_bytes.len);
+            try desc.checkList(target.includes, desc.string_bytes.len);
+            try desc.checkList(target.public_includes, desc.string_bytes.len);
+            try desc.checkList(target.libraries, desc.targets.len);
 
             // Only the values an enum lists: a `switch` on any other is undefined behavior.
             if (std.enums.fromInt(Target.Kind, @backingInt(target.kind)) == null) return error.InvalidDescription;
             if (std.enums.fromInt(CStandard, @backingInt(target.c_standard)) == null) return error.InvalidDescription;
             if (std.enums.fromInt(CppStandard, @backingInt(target.cpp_standard)) == null) return error.InvalidDescription;
         }
+    }
 
-        // Both ends of a link are targets.
-        for (desc.links) |link| {
-            if (link.from >= desc.targets.len or link.to >= desc.targets.len) return error.InvalidDescription;
+    fn checkList(desc: Description, list: List, limit: usize) error{InvalidDescription}!void {
+        const start = @backingInt(list);
+        if (start >= desc.lists.len) return error.InvalidDescription;
+        // The length and all the items must fit in the table.
+        if (desc.lists[start] > desc.lists.len - start - 1) return error.InvalidDescription;
+        for (list.slice(desc.lists)) |position| {
+            if (position >= limit) return error.InvalidDescription;
         }
     }
-};
-
-/// targets[from] links targets[to]. Indices into Description.targets.
-pub const Link = extern struct {
-    from: u32,
-    to: u32,
 };
 
 pub const Target = extern struct {
@@ -83,6 +73,8 @@ pub const Target = extern struct {
     sources: List,
     includes: List,
     public_includes: List,
+    /// Direct library indices in declaration order.
+    libraries: List,
     c_standard: CStandard,
     cpp_standard: CppStandard,
 
@@ -136,13 +128,13 @@ pub const TextTarget = struct {
     sources: []const []const u8 = &.{},
     includes: []const []const u8 = &.{},
     public_includes: []const []const u8 = &.{},
+    libraries: []const u32 = &.{},
     c_standard: CStandard = .gnu17,
     cpp_standard: CppStandard = .@"c++23",
 };
 
-/// For tests: a description of `targets` and `links`, built through a `StringTable` the way the
-/// runtime builds one.
-pub fn fromText(arena: std.mem.Allocator, targets: []const TextTarget, links: []const Link) !Description {
+/// Builds a test description through the same StringTable as the runtime.
+pub fn fromText(arena: std.mem.Allocator, targets: []const TextTarget) !Description {
     var table: serialize.StringTable = .{};
     const records = try arena.alloc(Target, targets.len);
     for (records, targets) |*record, target| {
@@ -152,11 +144,12 @@ pub fn fromText(arena: std.mem.Allocator, targets: []const TextTarget, links: []
             .sources = try table.addStringList(arena, target.sources),
             .includes = try table.addStringList(arena, target.includes),
             .public_includes = try table.addStringList(arena, target.public_includes),
+            .libraries = try table.addList(arena, target.libraries),
             .c_standard = target.c_standard,
             .cpp_standard = target.cpp_standard,
         };
     }
-    return .{ .string_bytes = table.bytes.items, .lists = table.lists.items, .targets = records, .links = links };
+    return .{ .string_bytes = table.bytes.items, .lists = table.lists.items, .targets = records };
 }
 
 /// For tests: every target of `desc` with its text spelled out, so a whole target can be compared
@@ -170,6 +163,7 @@ pub fn toText(arena: std.mem.Allocator, desc: Description) ![]const TextTarget {
             .sources = try desc.strings(arena, target.sources),
             .includes = try desc.strings(arena, target.includes),
             .public_includes = try desc.strings(arena, target.public_includes),
+            .libraries = target.libraries.slice(desc.lists),
             .c_standard = target.c_standard,
             .cpp_standard = target.cpp_standard,
         };
@@ -211,7 +205,7 @@ test "isValidName: everything else is not allowed" {
 test "strings: a list's texts, in order, with repeats" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const desc: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{ "src/", "main.c", "src/" } }}, &.{});
+    const desc: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{ "src/", "main.c", "src/" } }});
 
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "src/", "main.c", "src/" }), try desc.strings(arena.allocator(), desc.targets[0].sources));
 }
@@ -220,10 +214,11 @@ test "fromText and toText: a description survives the trip through the table" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const targets = [_]TextTarget{
-        .{ .name = "app", .sources = &.{"src/"}, .includes = &.{"include/"} },
+        .{ .name = "app", .libraries = &.{1}, .sources = &.{"src/"}, .includes = &.{"include/"} },
         .{ .kind = .library, .name = "shapes", .sources = &.{"lib/"}, .public_includes = &.{"include/"}, .c_standard = .c11 },
     };
-    const desc: Description = try fromText(arena.allocator(), &targets, &.{.{ .from = 0, .to = 1 }});
+    const desc: Description = try fromText(arena.allocator(), &targets);
+    try desc.check();
 
     try testing.expectEqualDeep(@as([]const TextTarget, &targets), try toText(arena.allocator(), desc));
     // "include/" is in both targets, but stored once.
@@ -233,7 +228,7 @@ test "fromText and toText: a description survives the trip through the table" {
 test "check: a description built by the table passes" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const desc: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }}, &.{});
+    const desc: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }});
 
     try desc.check();
 }
@@ -241,7 +236,7 @@ test "check: a description built by the table passes" {
 test "check: text that doesn't end with a 0" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var desc: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }}, &.{});
+    var desc: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }});
     // Cut off the last 0: "app\0src/\0" becomes "app\0src/".
     desc.string_bytes = desc.string_bytes[0 .. desc.string_bytes.len - 1];
 
@@ -251,14 +246,22 @@ test "check: text that doesn't end with a 0" {
 test "check: a position outside its array" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    // string_bytes: "app\0src/\0" (9 bytes). lists: sources [1, 4], includes [0], public_includes [0].
-    const valid: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }}, &.{});
+    // string_bytes: "app\0src/\0" (9 bytes). lists: sources [1, 4], includes [0], public_includes [0], libraries [0].
+    const valid: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }});
     var desc = valid;
     var targets = [1]Target{valid.targets[0]};
-    var lists = [4]u32{ 1, 4, 0, 0 };
+    var lists = [5]u32{ 1, 4, 0, 0, 0 };
     desc.targets = &targets;
     desc.lists = &lists;
     try desc.check();
+
+    // A missing library list or a list that runs past the end.
+    targets[0].libraries = @fromBackingInt(5);
+    try testing.expectError(error.InvalidDescription, desc.check());
+    targets[0] = valid.targets[0];
+    lists[4] = 1;
+    try testing.expectError(error.InvalidDescription, desc.check());
+    lists[4] = 0;
 
     // A name past the end of the text.
     targets[0].name = @fromBackingInt(9);
@@ -266,12 +269,12 @@ test "check: a position outside its array" {
     targets[0] = valid.targets[0];
 
     // A list past the end of `lists`.
-    targets[0].sources = @fromBackingInt(4);
+    targets[0].sources = @fromBackingInt(5);
     try testing.expectError(error.InvalidDescription, desc.check());
     targets[0] = valid.targets[0];
 
-    // A list longer than what's left of `lists`: 4 items, but only 3 numbers follow.
-    lists[0] = 4;
+    // A list longer than what's left of `lists`: 5 items, but only 4 numbers follow.
+    lists[0] = 5;
     try testing.expectError(error.InvalidDescription, desc.check());
     lists[0] = 1;
 
@@ -283,37 +286,29 @@ test "check: a position outside its array" {
 test "check: an enum value that doesn't exist" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const valid: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }}, &.{});
+    const valid: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }});
     var desc = valid;
     var targets = [1]Target{valid.targets[0]};
     desc.targets = &targets;
 
     // Written as bytes, the way a damaged file would hold them: Zig won't make such a value directly.
-    const raw: *[7]u32 = @ptrCast(&targets[0]);
+    const raw: *[8]u32 = @ptrCast(&targets[0]);
 
     raw[0] = 2; // kind: only 0 and 1 exist
     try testing.expectError(error.InvalidDescription, desc.check());
     targets[0] = valid.targets[0];
 
-    raw[5] = 0; // c_standard: 0 means "not chosen" in build.h, but the runtime always picks one
+    raw[6] = 0; // c_standard: 0 means "not chosen" in build.h, but the runtime always picks one
     try testing.expectError(error.InvalidDescription, desc.check());
     targets[0] = valid.targets[0];
 
-    raw[6] = 99; // cpp_standard
+    raw[7] = 99; // cpp_standard
     try testing.expectError(error.InvalidDescription, desc.check());
 }
 
 test "check: a link to a target that doesn't exist" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const two_targets = [_]TextTarget{ .{ .sources = &.{"src/"} }, .{ .kind = .library, .name = "math", .sources = &.{"math/"} } };
-
-    const valid: Description = try fromText(arena.allocator(), &two_targets, &.{.{ .from = 0, .to = 1 }});
-    try valid.check();
-
-    const bad_to: Description = try fromText(arena.allocator(), &two_targets, &.{.{ .from = 0, .to = 2 }});
-    try testing.expectError(error.InvalidDescription, bad_to.check());
-
-    const bad_from: Description = try fromText(arena.allocator(), &two_targets, &.{.{ .from = 2, .to = 1 }});
-    try testing.expectError(error.InvalidDescription, bad_from.check());
+    const desc = try fromText(arena.allocator(), &.{.{ .libraries = &.{1} }});
+    try testing.expectError(error.InvalidDescription, desc.check());
 }
