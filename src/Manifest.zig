@@ -199,7 +199,7 @@ fn timestampToStore(io: std.Io, timestamp: std.Io.Timestamp) i64 {
 /// Hashes a command, for an output's `inputs_hash`. Zig's version and the runtime's hash are part
 /// of the paths in weld's commands, so a change in either gives another hash too.
 pub fn hashCommand(argv: []const []const u8) u64 {
-    var hasher: std.hash.XxHash3 = .init(0);
+    var hasher: std.hash.XxHash64 = .init(0);
     for (argv) |arg| {
         // The length first, so "ab" "c" and "a" "bc" give different hashes.
         hasher.update(std.mem.asBytes(&arg.len));
@@ -208,14 +208,14 @@ pub fn hashCommand(argv: []const []const u8) u64 {
     return hasher.final();
 }
 
-/// Hashes a file's content using XxHash3. Reads file in 16KB chunks.
+/// Hashes a file's content using XxHash64. Reads file in 16KB chunks.
 fn hashFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !u64 {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
 
     var buffer: [16 * 1024]u8 = undefined;
     var file_reader = file.reader(io, &.{});
-    var hasher: std.hash.XxHash3 = .init(0);
+    var hasher: std.hash.XxHash64 = .init(0);
 
     while (true) {
         const bytes_read = file_reader.interface.readSliceShort(&buffer) catch return file_reader.err.?;
@@ -329,7 +329,7 @@ test "hashFile: gives the same hash as hashing all the bytes at once" {
     for ([_]usize{ 0, 5, chunk_size - 1, chunk_size, chunk_size + 1, 2 * chunk_size, data.len }) |size| {
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "file", .data = data[0..size] });
 
-        const expected = std.hash.XxHash3.hash(0, data[0..size]);
+        const expected = std.hash.XxHash64.hash(0, data[0..size]);
         try std.testing.expectEqual(expected, try hashFile(std.testing.io, tmp.dir, "file"));
     }
 }
@@ -409,7 +409,7 @@ test "addFile: stores the file's size, timestamp, hash and path" {
     const file = builder.files.items[0];
     try std.testing.expectEqual(10, file.size);
     try std.testing.expectEqual(stat.ctime.nanoseconds, file.timestamp);
-    try std.testing.expectEqual(std.hash.XxHash3.hash(0, "int x = 1;"), file.hash);
+    try std.testing.expectEqual(std.hash.XxHash64.hash(0, "int x = 1;"), file.hash);
     try std.testing.expectEqualStrings("build.c", file.path.slice(builder.table.bytes.items));
 }
 
@@ -540,7 +540,7 @@ test "findChangedFiles: replacing a file can preserve its size and mtime" {
     var vtable: std.Io.VTable = undefined;
     const io = laterIo(&vtable);
     for ([_][]const u8{ "int x = 1;", "int x = 2;" }, [_]bool{ false, true }) |previous, expected| {
-        const hash = std.hash.XxHash3.hash(0, previous);
+        const hash = std.hash.XxHash64.hash(0, previous);
         var manifest: Manifest = .{
             .string_bytes = "util.h\x00",
             .lists = &.{},
