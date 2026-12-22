@@ -42,7 +42,12 @@ pub fn build(b: *std.Build) void {
         .linkage = .static,
         .root_module = b.createModule(.{
             .root_source_file = b.path("runtime/runtime.zig"),
-            .target = target,
+            // Use the same target triple as the build runner.
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = target.result.cpu.arch,
+                .os_tag = target.result.os.tag,
+                .abi = target.result.abi,
+            }),
             .optimize = .ReleaseSafe,
             .strip = true,
             .link_libc = true,
