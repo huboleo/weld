@@ -14,6 +14,13 @@ const WeldStrings = extern struct {
     count: usize,
 };
 
+// Keep raw numbers until addTarget has checked them.
+const WeldTarget = extern struct {
+    arch: c_uint,
+    os: c_uint,
+    abi: c_uint,
+};
+
 /// `weld_executable_options`: `name` is null when it was left out.
 const ExecutableOptions = extern struct {
     name: ?[*:0]const u8,
@@ -21,6 +28,9 @@ const ExecutableOptions = extern struct {
     includes: WeldStrings,
     c_standard: c_uint,
     cpp_standard: c_uint,
+    target: WeldTarget,
+    optimization: c_uint,
+    compiler_flags: WeldStrings,
 };
 
 /// `weld_library_options`
@@ -31,6 +41,9 @@ const LibraryOptions = extern struct {
     public_includes: WeldStrings,
     c_standard: c_uint,
     cpp_standard: c_uint,
+    target: WeldTarget,
+    optimization: c_uint,
+    compiler_flags: WeldStrings,
 };
 
 const Options = union(description.Target.Kind) {
@@ -158,8 +171,22 @@ fn addTarget(b: *Build, options: Options) !*Handle {
             else
                 &.{};
 
-            const c_standard = toStandard(description.CStandard, o.c_standard, .gnu17, .{ .function = function, .target = name, .field = "c_standard" });
-            const cpp_standard = toStandard(description.CppStandard, o.cpp_standard, .@"c++23", .{ .function = function, .target = name, .field = "cpp_standard" });
+            const c_standard = toEnum(description.CStandard, o.c_standard, .gnu17, .{ .function = function, .target = name, .field = "c_standard" });
+            const cpp_standard = toEnum(description.CppStandard, o.cpp_standard, .@"c++23", .{ .function = function, .target = name, .field = "cpp_standard" });
+
+            const target: description.TargetTriple = .{
+                .arch = toEnum(description.Arch, o.target.arch, .unset, .{ .function = function, .target = name, .field = "target.arch" }),
+                .os = toEnum(description.Os, o.target.os, .unset, .{ .function = function, .target = name, .field = "target.os" }),
+                .abi = toEnum(description.Abi, o.target.abi, .unset, .{ .function = function, .target = name, .field = "target.abi" }),
+            };
+            if (!target.isComplete()) {
+                fail("{s}(\"{s}\"): set both target.arch and target.os or omit target for the host", .{ function, name });
+            }
+            const optimization = toEnum(description.Optimization, o.optimization, .unset, .{ .function = function, .target = name, .field = "optimization" });
+            const flags = try stringSlices(b.arena, o.compiler_flags, .{ .function = function, .target = name, .field = "compiler_flags" });
+            for (flags, 0..) |flag, i| {
+                if (flag.len == 0) fail("{s}(\"{s}\"): compiler_flags[{d}] is empty", .{ function, name, i });
+            }
 
             try b.targets.append(b.arena, .{
                 .kind = kind,
@@ -170,6 +197,9 @@ fn addTarget(b: *Build, options: Options) !*Handle {
                 .libraries = undefined, // Filled in by writeDescription.
                 .c_standard = c_standard,
                 .cpp_standard = cpp_standard,
+                .target = target,
+                .optimization = optimization,
+                .compiler_flags = try b.table.addStringList(b.arena, flags),
             });
 
             try b.libraries.append(b.arena, .empty);
@@ -252,10 +282,10 @@ export fn weld_library_link(target: ?*Handle, lib: ?*Handle) void {
     link(.library, target, lib) catch @panic("out of memory");
 }
 
-/// The C list as slices of the script's own text. A null list gives an empty slice; a NULL entry
-/// ends the script with an error message.
+/// Borrow the script's text until addTarget copies it into the string table.
 fn stringSlices(arena: std.mem.Allocator, list: WeldStrings, origin: Origin) ![]const []const u8 {
-    const items = list.items orelse return &.{};
+    if (list.count == 0) return &.{};
+    const items = list.items orelse fail("{s}(\"{s}\"): {s}.items is NULL but count is {d}", .{ origin.function, origin.target, origin.field, list.count });
 
     const slices = try arena.alloc([]const u8, list.count);
     for (items[0..list.count], slices, 0..) |item, *slot, i| {
@@ -266,13 +296,11 @@ fn stringSlices(arena: std.mem.Allocator, list: WeldStrings, origin: Origin) ![]
     return slices;
 }
 
-/// Turns the number a script passed into a standard. 0 means the script left
-/// the field out and gives `default`; an unknown number ends the script with
-/// an error message.
-fn toStandard(comptime Standard: type, number: c_uint, default: Standard, origin: Origin) Standard {
+/// Zero means the script left the field out.
+fn toEnum(comptime E: type, number: c_uint, default: E, origin: Origin) E {
     if (number == 0) return default;
 
-    return std.enums.fromInt(Standard, number) orelse
+    return std.enums.fromInt(E, number) orelse
         fail("{s}(\"{s}\"): {s} has an unknown value {d}", .{ origin.function, origin.target, origin.field, number });
 }
 
@@ -307,6 +335,7 @@ test "mirrored types have the same layout as in build.h" {
     // build.h translated to Zig by translate-c (see build.zig).
     const c = @import("build_h");
     try expectSameLayout(WeldStrings, c.weld_strings);
+    try expectSameLayout(WeldTarget, c.weld_target);
     try expectSameLayout(ExecutableOptions, c.weld_executable_options);
     try expectSameLayout(LibraryOptions, c.weld_library_options);
 }
@@ -334,4 +363,22 @@ test "standards have the same numbers as in build.h" {
     // 0 means "not set", so it must not be a standard.
     try std.testing.expectEqual(null, std.enums.fromInt(CStandard, 0));
     try std.testing.expectEqual(null, std.enums.fromInt(CppStandard, 0));
+}
+
+test "target and optimization values match build.h" {
+    const c = @import("build_h");
+    inline for (.{ description.Arch, description.Os, description.Abi, description.Optimization }, .{
+        "WELD_ARCH_", "WELD_OS_", "WELD_ABI_", "WELD_OPTIMIZATION_",
+    }) |E, prefix| {
+        try std.testing.expectEqual(0, @backingInt(E.unset));
+        inline for (comptime std.meta.fieldNames(E)[1..]) |name| {
+            const suffix = comptime blk: {
+                if (E == description.Optimization) break :blk name;
+                var buf: [name.len]u8 = undefined;
+                _ = std.ascii.upperString(&buf, name);
+                break :blk buf;
+            };
+            try std.testing.expectEqual(@field(c, prefix ++ suffix), @backingInt(@field(E, name)));
+        }
+    }
 }

@@ -641,6 +641,26 @@ test "runtime: a target without sources is reported" {
     , "weld_add_executable(\"app\"): sources is missing\n");
 }
 
+test "runtime: invalid target, optimization and compiler flags are reported at declaration" {
+    const cases = .{
+        .{ ".target = { .os = WELD_OS_LINUX }", "set both target.arch and target.os or omit target for the host" },
+        .{ ".target = { .abi = 99 }", "target.abi has an unknown value 99" },
+        .{ ".optimization = 99", "optimization has an unknown value 99" },
+        .{ ".compiler_flags = WELD_LIST(\"-Wall\", \"\")", "compiler_flags[1] is empty" },
+        .{ ".compiler_flags = WELD_LIST(NULL)", "compiler_flags[0] is NULL" },
+        .{ ".compiler_flags = { .count = 1 }", "compiler_flags.items is NULL but count is 1" },
+    };
+    inline for (cases) |case| {
+        try expectScriptError(
+            "#include <weld/build.h>\n" ++
+                "void build(weld_build* b) {\n" ++
+                "    weld_executable_options o = { .name = \"app\", .sources = WELD_LIST(\"src/\"), " ++ case[0] ++ " };\n" ++
+                "    weld_add_executable(b, &o);\n}",
+            "weld_add_executable(\"app\"): " ++ case[1] ++ "\n",
+        );
+    }
+}
+
 test "runtime: a NULL handle in a link is reported" {
     try expectScriptError(
         \\#include <weld/build.h>
@@ -852,6 +872,7 @@ test "describe: runs a C++ build script and returns its targets" {
         \\        .includes = {"include/"},
         \\        .c_standard = weld::CStandard::c11,
         \\        .cpp_standard = weld::CppStandard::cpp20,
+        \\        .target = { .arch = weld::Arch::aarch64, .os = weld::Os::macos },
         \\    });
         \\}
         ,
@@ -868,6 +889,7 @@ test "describe: runs a C++ build script and returns its targets" {
             .includes = &.{"include/"},
             .c_standard = .c11,
             .cpp_standard = .@"c++20",
+            .target = .{ .arch = .aarch64, .os = .macos },
         },
     }), try description.toText(ctx.arena, desc));
 }
@@ -883,6 +905,9 @@ const every_field_targets = [_]TextTarget{
         .public_includes = &.{},
         .c_standard = .c11,
         .cpp_standard = .@"c++17",
+        .target = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
+        .optimization = .O0,
+        .compiler_flags = &.{ "-Wall", "-DNAME=two words" },
     },
     .{
         .kind = .library,
@@ -893,6 +918,9 @@ const every_field_targets = [_]TextTarget{
         .public_includes = &.{ "api/", "shapes/include/" },
         .c_standard = .gnu23,
         .cpp_standard = .@"c++20",
+        .target = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
+        .optimization = .Os,
+        .compiler_flags = &.{ "-include", "my header.h" },
     },
     .{
         .kind = .library,
@@ -902,6 +930,9 @@ const every_field_targets = [_]TextTarget{
         .public_includes = &.{"math/include/"},
         .c_standard = .c17,
         .cpp_standard = .@"c++14",
+        .target = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
+        .optimization = .O3,
+        .compiler_flags = &.{ "-Wextra", "-Wall", "-Wextra" },
     },
 };
 

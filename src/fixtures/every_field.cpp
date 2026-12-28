@@ -9,6 +9,9 @@ void build(weld::Build& b) {
         .includes = {"tool/include/", "shared/"},
         .c_standard = weld::CStandard::c11,
         .cpp_standard = weld::CppStandard::cpp17,
+        .target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu },
+        .optimization = weld::Optimization::O0,
+        .compiler_flags = {"-Wall", "-DNAME=two words"},
     });
 
     auto shapes = b.add_library({
@@ -18,6 +21,9 @@ void build(weld::Build& b) {
         .public_includes = {"api/", "shapes/include/"},
         .c_standard = weld::CStandard::gnu23,
         .cpp_standard = weld::CppStandard::cpp20,
+        .target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu },
+        .optimization = weld::Optimization::Os,
+        .compiler_flags = {"-include", "my header.h"},
     });
 
     auto math = b.add_library({
@@ -27,6 +33,9 @@ void build(weld::Build& b) {
         .public_includes = {"math/include/"},
         .c_standard = weld::CStandard::c17,
         .cpp_standard = weld::CppStandard::cpp14,
+        .target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu },
+        .optimization = weld::Optimization::O3,
+        .compiler_flags = {"-Wextra", "-Wall", "-Wextra"},
     });
 
     shapes.link(math);

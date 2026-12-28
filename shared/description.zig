@@ -48,11 +48,20 @@ pub const Description = struct {
             try desc.checkList(target.includes, desc.string_bytes.len);
             try desc.checkList(target.public_includes, desc.string_bytes.len);
             try desc.checkList(target.libraries, desc.targets.len);
+            try desc.checkList(target.compiler_flags, desc.string_bytes.len);
+            for (target.compiler_flags.slice(desc.lists)) |pos| {
+                if (desc.string_bytes[pos] == 0) return error.InvalidDescription;
+            }
 
             // Only the values an enum lists: a `switch` on any other is undefined behavior.
             if (std.enums.fromInt(Target.Kind, @backingInt(target.kind)) == null) return error.InvalidDescription;
             if (std.enums.fromInt(CStandard, @backingInt(target.c_standard)) == null) return error.InvalidDescription;
             if (std.enums.fromInt(CppStandard, @backingInt(target.cpp_standard)) == null) return error.InvalidDescription;
+            if (std.enums.fromInt(Arch, @backingInt(target.target.arch)) == null) return error.InvalidDescription;
+            if (std.enums.fromInt(Os, @backingInt(target.target.os)) == null) return error.InvalidDescription;
+            if (std.enums.fromInt(Abi, @backingInt(target.target.abi)) == null) return error.InvalidDescription;
+            if (std.enums.fromInt(Optimization, @backingInt(target.optimization)) == null) return error.InvalidDescription;
+            if (!target.target.isComplete()) return error.InvalidDescription;
         }
     }
 
@@ -77,8 +86,28 @@ pub const Target = extern struct {
     libraries: List,
     c_standard: CStandard,
     cpp_standard: CppStandard,
+    target: TargetTriple,
+    optimization: Optimization,
+    compiler_flags: List,
 
     pub const Kind = enum(u32) { executable, library };
+};
+
+// Keep omitted settings distinct from explicit "none" and -O0 until resolution.
+pub const Arch = enum(c_uint) { unset, x86_64, x86, aarch64, arm };
+pub const Os = enum(c_uint) { unset, windows, macos, linux };
+pub const Abi = enum(c_uint) { unset, none, gnu, musl, msvc, gnueabi, gnueabihf, musleabi, musleabihf };
+pub const Optimization = enum(c_uint) { unset, O0, O1, O2, O3, Og, Os, Oz };
+
+pub const TargetTriple = extern struct {
+    arch: Arch = .unset,
+    os: Os = .unset,
+    abi: Abi = .unset,
+
+    pub fn isComplete(triple: TargetTriple) bool {
+        if (triple.arch == .unset) return triple.os == .unset and triple.abi == .unset;
+        return triple.os != .unset;
+    }
 };
 
 // The names are the values of the compiler's -std flag. The numbers are the ones in build.h, where
@@ -131,6 +160,9 @@ pub const TextTarget = struct {
     libraries: []const u32 = &.{},
     c_standard: CStandard = .gnu17,
     cpp_standard: CppStandard = .@"c++23",
+    target: TargetTriple = .{},
+    optimization: Optimization = .unset,
+    compiler_flags: []const []const u8 = &.{},
 };
 
 /// Builds a test description through the same StringTable as the runtime.
@@ -147,6 +179,9 @@ pub fn fromText(arena: std.mem.Allocator, targets: []const TextTarget) !Descript
             .libraries = try table.addList(arena, target.libraries),
             .c_standard = target.c_standard,
             .cpp_standard = target.cpp_standard,
+            .target = target.target,
+            .optimization = target.optimization,
+            .compiler_flags = try table.addStringList(arena, target.compiler_flags),
         };
     }
     return .{ .string_bytes = table.bytes.items, .lists = table.lists.items, .targets = records };
@@ -166,6 +201,9 @@ pub fn toText(arena: std.mem.Allocator, desc: Description) ![]const TextTarget {
             .libraries = target.libraries.slice(desc.lists),
             .c_standard = target.c_standard,
             .cpp_standard = target.cpp_standard,
+            .target = target.target,
+            .optimization = target.optimization,
+            .compiler_flags = try desc.strings(arena, target.compiler_flags),
         };
     }
     return texts;
@@ -214,7 +252,15 @@ test "fromText and toText: a description survives the trip through the table" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const targets = [_]TextTarget{
-        .{ .name = "app", .libraries = &.{1}, .sources = &.{"src/"}, .includes = &.{"include/"} },
+        .{
+            .name = "app",
+            .libraries = &.{1},
+            .sources = &.{"src/"},
+            .includes = &.{"include/"},
+            .target = .{ .arch = .aarch64, .os = .macos, .abi = .none },
+            .optimization = .O0,
+            .compiler_flags = &.{ "-Wall", "-DNAME=a b" },
+        },
         .{ .kind = .library, .name = "shapes", .sources = &.{"lib/"}, .public_includes = &.{"include/"}, .c_standard = .c11 },
     };
     const desc: Description = try fromText(arena.allocator(), &targets);
@@ -246,22 +292,26 @@ test "check: text that doesn't end with a 0" {
 test "check: a position outside its array" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    // string_bytes: "app\0src/\0" (9 bytes). lists: sources [1, 4], includes [0], public_includes [0], libraries [0].
+    // string_bytes: "app\0src/\0" (9 bytes). lists: sources [1, 4], includes [0], public_includes [0], libraries [0], compiler_flags [0].
     const valid: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }});
     var desc = valid;
     var targets = [1]Target{valid.targets[0]};
-    var lists = [5]u32{ 1, 4, 0, 0, 0 };
+    var lists = [_]u32{ 1, 4, 0, 0, 0, 0 };
     desc.targets = &targets;
     desc.lists = &lists;
     try desc.check();
 
     // A missing library list or a list that runs past the end.
-    targets[0].libraries = @fromBackingInt(5);
+    targets[0].libraries = @fromBackingInt(lists.len);
     try testing.expectError(error.InvalidDescription, desc.check());
     targets[0] = valid.targets[0];
-    lists[4] = 1;
+    lists[4] = 2;
     try testing.expectError(error.InvalidDescription, desc.check());
     lists[4] = 0;
+
+    targets[0].compiler_flags = @fromBackingInt(lists.len);
+    try testing.expectError(error.InvalidDescription, desc.check());
+    targets[0] = valid.targets[0];
 
     // A name past the end of the text.
     targets[0].name = @fromBackingInt(9);
@@ -269,12 +319,12 @@ test "check: a position outside its array" {
     targets[0] = valid.targets[0];
 
     // A list past the end of `lists`.
-    targets[0].sources = @fromBackingInt(5);
+    targets[0].sources = @fromBackingInt(lists.len);
     try testing.expectError(error.InvalidDescription, desc.check());
     targets[0] = valid.targets[0];
 
-    // A list longer than what's left of `lists`: 5 items, but only 4 numbers follow.
-    lists[0] = 5;
+    // A list longer than what's left of `lists`: 6 items, but only 5 numbers follow.
+    lists[0] = 6;
     try testing.expectError(error.InvalidDescription, desc.check());
     lists[0] = 1;
 
@@ -292,18 +342,29 @@ test "check: an enum value that doesn't exist" {
     desc.targets = &targets;
 
     // Written as bytes, the way a damaged file would hold them: Zig won't make such a value directly.
-    const raw: *[8]u32 = @ptrCast(&targets[0]);
-
-    raw[0] = 2; // kind: only 0 and 1 exist
+    const t = &targets[0];
+    inline for (.{ &t.kind, &t.c_standard, &t.cpp_standard, &t.target.arch, &t.target.os, &t.target.abi, &t.optimization }) |field| {
+        const raw: *u32 = @ptrCast(field);
+        raw.* = 99;
+        try testing.expectError(error.InvalidDescription, desc.check());
+        t.* = valid.targets[0];
+    }
+    const standard: *u32 = @ptrCast(&t.c_standard);
+    standard.* = 0; // The runtime always picks a C standard.
     try testing.expectError(error.InvalidDescription, desc.check());
-    targets[0] = valid.targets[0];
+}
 
-    raw[6] = 0; // c_standard: 0 means "not chosen" in build.h, but the runtime always picks one
-    try testing.expectError(error.InvalidDescription, desc.check());
-    targets[0] = valid.targets[0];
-
-    raw[7] = 99; // cpp_standard
-    try testing.expectError(error.InvalidDescription, desc.check());
+test "check: incomplete target or empty compiler argument" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]TextTarget{
+        .{ .target = .{ .arch = .arm } },
+        .{ .target = .{ .abi = .gnu } },
+        .{ .compiler_flags = &.{ "-Wall", "" } },
+    }) |target| {
+        const desc = try fromText(arena.allocator(), &.{target});
+        try testing.expectError(error.InvalidDescription, desc.check());
+    }
 }
 
 test "check: a link to a target that doesn't exist" {

@@ -1,5 +1,5 @@
 // Calls every weld_* function with every field filled, for the end-to-end test of the C boundary
-// in build_script.zig. Every value is different and none is a default, so a field that is dropped or
+// in build_script.zig. All three targets share a platform. A field that is dropped or
 // swapped on its way to the description makes the test fail. every_field.cpp declares the same
 // targets through the C++ wrapper.
 #include <weld/build.h>
@@ -11,6 +11,9 @@ void build(weld_build* b) {
         .includes = WELD_LIST("tool/include/", "shared/"),
         .c_standard = WELD_C_11,
         .cpp_standard = WELD_CPP_17,
+        .target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU },
+        .optimization = WELD_OPTIMIZATION_O0,
+        .compiler_flags = WELD_LIST("-Wall", "-DNAME=two words"),
     };
     weld_executable* tool = weld_add_executable(b, &tool_options);
 
@@ -21,6 +24,9 @@ void build(weld_build* b) {
         .public_includes = WELD_LIST("api/", "shapes/include/"),
         .c_standard = WELD_C_GNU23,
         .cpp_standard = WELD_CPP_20,
+        .target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU },
+        .optimization = WELD_OPTIMIZATION_Os,
+        .compiler_flags = WELD_LIST("-include", "my header.h"),
     };
     weld_library* shapes = weld_add_library(b, &shapes_options);
 
@@ -31,6 +37,9 @@ void build(weld_build* b) {
         .public_includes = WELD_LIST("math/include/"),
         .c_standard = WELD_C_17,
         .cpp_standard = WELD_CPP_14,
+        .target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU },
+        .optimization = WELD_OPTIMIZATION_O3,
+        .compiler_flags = WELD_LIST("-Wextra", "-Wall", "-Wextra"),
     };
     weld_library* math = weld_add_library(b, &math_options);
 

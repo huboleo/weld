@@ -34,6 +34,48 @@ typedef enum {
     WELD_CPP_23,
 } weld_cpp_standard;
 
+// Zero means the setting was omitted. The names follow Zig's target spellings.
+typedef enum {
+    WELD_ARCH_X86_64 = 1,
+    WELD_ARCH_X86,
+    WELD_ARCH_AARCH64,
+    WELD_ARCH_ARM,
+} weld_arch;
+
+typedef enum {
+    WELD_OS_WINDOWS = 1,
+    WELD_OS_MACOS,
+    WELD_OS_LINUX,
+} weld_os;
+
+typedef enum {
+    WELD_ABI_NONE = 1, // Explicit "none", as in aarch64-macos-none.
+    WELD_ABI_GNU,
+    WELD_ABI_MUSL,
+    WELD_ABI_MSVC,
+    // 32-bit ARM on Linux.
+    WELD_ABI_GNUEABI,
+    WELD_ABI_GNUEABIHF,
+    WELD_ABI_MUSLEABI,
+    WELD_ABI_MUSLEABIHF,
+} weld_abi;
+
+typedef struct {
+    weld_arch arch;
+    weld_os os;
+    weld_abi abi;
+} weld_target;
+
+typedef enum {
+    WELD_OPTIMIZATION_O0 = 1,
+    WELD_OPTIMIZATION_O1,
+    WELD_OPTIMIZATION_O2,
+    WELD_OPTIMIZATION_O3,
+    WELD_OPTIMIZATION_Og,
+    WELD_OPTIMIZATION_Os,
+    WELD_OPTIMIZATION_Oz,
+} weld_optimization;
+
 typedef struct {
     // Required, and unique among all targets, whatever the case ("app" and "App" clash). Only
     // letters, digits, '_', '-' and '.', and no '.' or '-' at the start.
@@ -50,6 +92,12 @@ typedef struct {
     weld_c_standard c_standard;
     // Optional, WELD_CPP_23 if left out.
     weld_cpp_standard cpp_standard;
+    // Omit for the host. Otherwise set arch and os. An omitted abi uses Zig's default.
+    weld_target target;
+    // Omit for the build profile's default. O0 explicitly disables optimization.
+    weld_optimization optimization;
+    // Optional. One nonempty argument per entry, in order, for this target's C and C++ sources.
+    weld_strings compiler_flags;
 } weld_executable_options;
 
 // The fields of weld_executable_options, plus public_includes.
@@ -62,6 +110,9 @@ typedef struct {
     weld_strings public_includes;
     weld_c_standard c_standard;
     weld_cpp_standard cpp_standard;
+    weld_target target;
+    weld_optimization optimization;
+    weld_strings compiler_flags;
 } weld_library_options;
 
 typedef struct weld_executable weld_executable;
