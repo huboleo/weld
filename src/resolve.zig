@@ -1,3 +1,4 @@
+const std = @import("std");
 const paths = @import("paths.zig");
 const context = @import("context.zig");
 const description = @import("description");
@@ -15,16 +16,24 @@ const Target = struct {
     name: []const u8,
     kind: description.Target.Kind,
     sources: Sources,
+    include_args: []const []const u8,
+    standards: std.EnumArray(Project.Language, []const u8),
     libraries: []const u32,
 };
 
 pub fn resolve(ctx: Context, project: Project, desc: Description) !Resolved {
     const targets = try ctx.arena.alloc(Target, desc.targets.len);
-    for (targets, desc.targets) |*resolved, target| {
+    for (targets, desc.targets, 0..) |*resolved, target, index| {
+        const sources = try paths.expand(ctx, project, try desc.strings(ctx.arena, target.sources));
         resolved.* = .{
             .name = target.name.slice(desc.string_bytes),
             .kind = target.kind,
-            .sources = try paths.expand(ctx, project, try desc.strings(ctx.arena, target.sources)),
+            .sources = sources,
+            .include_args = try includeArgs(ctx.arena, desc, @intCast(index), sources.directories),
+            .standards = .init(.{
+                .c = standardFlag(target.c_standard),
+                .@"c++" = standardFlag(target.cpp_standard),
+            }),
             .libraries = target.libraries.slice(desc.lists),
         };
     }
@@ -32,9 +41,49 @@ pub fn resolve(ctx: Context, project: Project, desc: Description) !Resolved {
     return .{ .targets = targets };
 }
 
+/// Private includes come first. Walk breadth first so nearer libraries win when headers share a name.
+fn includeArgs(arena: std.mem.Allocator, desc: Description, index: u32, directories: []const []const u8) ![]const []const u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    for (try desc.strings(arena, desc.targets[index].includes)) |path| {
+        try args.appendSlice(arena, &.{ "-I", path });
+    }
+
+    var visited: std.bit_set.Dynamic = try .initEmpty(arena, desc.targets.len);
+    visited.set(index);
+    var queue: std.ArrayList(u32) = .empty;
+    try queue.append(arena, index);
+
+    var next: usize = 0;
+    while (next < queue.items.len) : (next += 1) {
+        const target = desc.targets[queue.items[next]];
+        for (try desc.strings(arena, target.public_includes)) |path| {
+            try args.appendSlice(arena, &.{ "-I", path });
+        }
+        for (target.libraries.slice(desc.lists)) |library| {
+            if (visited.isSet(library)) continue;
+            visited.set(library);
+            try queue.append(arena, library);
+        }
+    }
+
+    // Only quoted includes should search source directories.
+    for (directories) |directory| {
+        try args.appendSlice(arena, &.{ "-iquote", directory });
+    }
+    return args.items;
+}
+
+/// Returns the compiler's flag for a C or C++ standard, e.g. "-std=c++20". `inline else` makes one
+/// case per standard, so every flag is put together at compile time.
+fn standardFlag(standard: anytype) []const u8 {
+    return switch (standard) {
+        inline else => |s| "-std=" ++ @tagName(s),
+    };
+}
+
 // ---------------------------------------------------------------- tests
 
-const testing = @import("std").testing;
+const testing = std.testing;
 
 test "resolve: library indices keep pointing to the right targets in link order" {
     var t: context.TestContext = .init();
@@ -88,4 +137,24 @@ test "resolve: a missing source in a later target fails the whole resolution" {
 
     try testing.expectError(error.AlreadyReported, resolve(ctx, Project.forTests(t.tmp.dir, .c), desc));
     try testing.expectEqualStrings("source 'missing.c' not found\n", t.output.written());
+}
+
+test "resolve: includes follow search order and a shared library contributes only once" {
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    // Both shapes and ui link math.
+    const desc = try description.fromText(ctx.arena, &.{
+        .{ .includes = &.{"private/"}, .public_includes = &.{"public/"}, .libraries = &.{ 2, 1 } },
+        .{ .kind = .library, .includes = &.{"internal/"}, .public_includes = &.{"ui/"}, .libraries = &.{3} },
+        .{ .kind = .library, .public_includes = &.{"shapes/"}, .libraries = &.{3} },
+        .{ .kind = .library, .public_includes = &.{"math/"} },
+    });
+
+    const targets = (try resolve(ctx, Project.forTests(t.tmp.dir, .c), desc)).targets;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{
+        "-I", "private/", "-I", "public/", "-I", "shapes/", "-I", "ui/", "-I", "math/",
+    }), targets[0].include_args);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "-I", "internal/", "-I", "ui/", "-I", "math/" }), targets[1].include_args);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "-I", "math/" }), targets[3].include_args);
 }

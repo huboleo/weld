@@ -2,6 +2,7 @@ const std = @import("std");
 const description = @import("description");
 const context = @import("context.zig");
 const build_script = @import("build_script.zig");
+const resolve = @import("resolve.zig");
 const compile_commands = @import("compile_commands.zig");
 const zig_flags = @import("zig_flags.zig");
 const tooling = @import("tooling.zig");
@@ -157,7 +158,8 @@ fn create(ctx: Context, home: Home, zig: Zig, config: Config, new_project: NewPr
         const project = try Project.find(ctx);
         defer project.close(ctx.io);
         const desc = try build_script.describe(ctx, home, zig, project);
-        try compile_commands.write(ctx, home, project, desc, try zig_flags.get(ctx, home, zig));
+        const resolved = try resolve.resolve(ctx, project, desc);
+        try compile_commands.write(ctx, home, project, resolved, try zig_flags.get(ctx, home, zig));
         try ctx.out.print("weld-out/compile_commands.json is up to date\n", .{});
     }
 
