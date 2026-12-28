@@ -3,10 +3,15 @@ const context = @import("context.zig");
 const Context = context.Context;
 const Project = @import("Project.zig");
 
+pub const Source = struct {
+    path: []const u8,
+    language: Project.Language,
+};
+
 /// What a target's `sources` stand for, relative to the project root.
 pub const Sources = struct {
     /// Sorted and without duplicates.
-    files: []const []const u8,
+    files: []const Source,
     /// The entries that are directories, passed to the compiler as `-iquote`. They keep the
     /// order of `sources`, because the first directory with a header wins.
     directories: []const []const u8,
@@ -18,7 +23,7 @@ pub const Sources = struct {
 pub fn expand(ctx: Context, project: Project, paths: []const []const u8) !Sources {
     const dir = project.dir;
     const skip_at_root = [_][]const u8{ Project.script_names.get(project.language), "weld-out", ".git" };
-    var files: std.ArrayList([]const u8) = .empty;
+    var files: std.ArrayList(Source) = .empty;
     var directories: std.ArrayList([]const u8) = .empty;
     var excluded: std.ArrayList([]const u8) = .empty;
 
@@ -70,24 +75,24 @@ pub fn expand(ctx: Context, project: Project, paths: []const []const u8) !Source
                     },
                     .file => {
                         // Checked first, so only sources get a path built.
-                        if (!isSource(entry.path)) continue;
+                        const language = sourceLanguage(entry.path) orelse continue;
                         const file = try std.fs.path.resolveAlloc(ctx.arena, &.{ path, entry.path });
-                        if (!contains(excluded.items, file)) try files.append(ctx.arena, file);
+                        if (!contains(excluded.items, file)) try files.append(ctx.arena, .{ .path = file, .language = language });
                     },
                     else => {},
                 }
             }
         } else {
-            if (!isSource(path)) {
+            const language = sourceLanguage(path) orelse {
                 try ctx.err.print("source '{s}' has an unsupported file type\n", .{path});
                 return error.AlreadyReported;
-            }
+            };
             const file = try std.fs.path.resolveAlloc(ctx.arena, &.{path});
-            try files.append(ctx.arena, file);
+            try files.append(ctx.arena, .{ .path = file, .language = language });
         }
     }
 
-    std.mem.sort([]const u8, files.items, {}, lessThan);
+    std.mem.sort(Source, files.items, {}, lessThan);
 
     return .{
         .files = removeDuplicates(files.items),
@@ -105,10 +110,10 @@ fn contains(list: []const []const u8, path: []const u8) bool {
 
 /// Moves the different files to the front of `files` and returns that part. `files` must be
 /// sorted: equal paths are then next to each other, so comparing with the last kept one is enough.
-fn removeDuplicates(files: [][]const u8) [][]const u8 {
+fn removeDuplicates(files: []Source) []Source {
     var count: usize = 0;
     for (files) |file| {
-        if (count > 0 and std.mem.eql(u8, file, files[count - 1])) continue;
+        if (count > 0 and std.mem.eql(u8, file.path, files[count - 1].path)) continue;
 
         files[count] = file;
         count += 1;
@@ -117,69 +122,56 @@ fn removeDuplicates(files: [][]const u8) [][]const u8 {
     return files[0..count];
 }
 
-/// Determines valid file types. In case of adding new extensions, just the if statement should be extended with such.
-fn isSource(path: []const u8) bool {
+fn sourceLanguage(path: []const u8) ?Project.Language {
     const extension = std.fs.path.extension(path);
-    if (std.mem.eql(u8, extension, ".c") or
-        std.mem.eql(u8, extension, ".cc") or
+    if (std.mem.eql(u8, extension, ".c")) return .c;
+    if (std.mem.eql(u8, extension, ".cc") or
         std.mem.eql(u8, extension, ".cpp") or
         std.mem.eql(u8, extension, ".cxx") or
         std.mem.eql(u8, extension, ".c++"))
     {
-        return true;
+        return .@"c++";
     }
-
-    return false;
+    return null;
 }
 
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
+fn lessThan(_: void, a: Source, b: Source) bool {
+    return std.mem.lessThan(u8, a.path, b.path);
 }
 
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
-test "isSource: C and C++ extensions" {
-    try testing.expect(isSource("main.c"));
-    try testing.expect(isSource("main.cc"));
-    try testing.expect(isSource("main.cpp"));
-    try testing.expect(isSource("main.cxx"));
-    try testing.expect(isSource("main.c++"));
+test "sourceLanguage: C and C++ extensions" {
+    try testing.expectEqual(Project.Language.c, sourceLanguage("main.c"));
+    for ([_][]const u8{ "main.cc", "main.cpp", "main.cxx", "main.c++" }) |path| {
+        try testing.expectEqual(Project.Language.@"c++", sourceLanguage(path));
+    }
 }
 
-test "isSource: only the last extension of the file name counts" {
-    try testing.expect(isSource("src/net/http.c"));
-    try testing.expect(isSource("parser.gen.cpp"));
-    try testing.expect(!isSource("main.c.txt"));
-    try testing.expect(!isSource("dir.c/README"));
+test "sourceLanguage: only the last extension of the file name counts" {
+    try testing.expectEqual(Project.Language.c, sourceLanguage("src/net/http.c"));
+    try testing.expectEqual(Project.Language.@"c++", sourceLanguage("parser.gen.cpp"));
+    try testing.expect(sourceLanguage("main.c.txt") == null);
+    try testing.expect(sourceLanguage("dir.c/README") == null);
 }
 
-test "isSource: everything else is not a source" {
-    try testing.expect(!isSource("main.h"));
-    try testing.expect(!isSource("main.hpp"));
-    try testing.expect(!isSource("main.C")); // case-sensitive
-    try testing.expect(!isSource("Makefile"));
-    try testing.expect(!isSource(".c")); // a hidden file, not an extension
-    try testing.expect(!isSource(""));
+test "sourceLanguage: everything else is not a source" {
+    for ([_][]const u8{ "main.h", "main.hpp", "main.C", "Makefile", ".c", "" }) |path| {
+        try testing.expect(sourceLanguage(path) == null);
+    }
 }
 
 test "removeDuplicates: keeps one of each, in order" {
-    var files = [_][]const u8{ "a.c", "a.c", "b.c", "c.c", "c.c", "c.c" };
-
-    try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "a.c", "b.c", "c.c" }),
-        @as([]const []const u8, removeDuplicates(&files)),
-    );
+    const other: Source = .{ .path = "z.c", .language = .c };
+    var files = [_]Source{ main_c, main_c, http_cpp, other, other, other };
+    try testing.expectEqualDeep(@as([]const Source, &.{ main_c, http_cpp, other }), removeDuplicates(&files));
 }
 
 test "removeDuplicates: nothing to remove" {
-    var files = [_][]const u8{ "a.c", "b.c" };
-
-    try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "a.c", "b.c" }),
-        @as([]const []const u8, removeDuplicates(&files)),
-    );
+    var files = [_]Source{ main_c, http_cpp };
+    try testing.expectEqualDeep(@as([]const Source, &.{ main_c, http_cpp }), removeDuplicates(&files));
 }
 
 test "removeDuplicates: an empty list stays empty" {
@@ -195,8 +187,11 @@ fn createFiles(dir: std.Io.Dir, paths: []const []const u8) !void {
 }
 
 /// `expand` returns paths in the system's own form: src/main.c, or src\main.c on Windows.
-const main_c = "src" ++ std.fs.path.sep_str ++ "main.c";
-const http_cpp = "src" ++ std.fs.path.sep_str ++ "net" ++ std.fs.path.sep_str ++ "http.cpp";
+const main_c: Source = .{ .path = "src" ++ std.fs.path.sep_str ++ "main.c", .language = .c };
+const http_cpp: Source = .{
+    .path = "src" ++ std.fs.path.sep_str ++ "net" ++ std.fs.path.sep_str ++ "http.cpp",
+    .language = .@"c++",
+};
 
 test "expand: a directory gives every source under it, sorted" {
     var t: context.TestContext = .init();
@@ -206,7 +201,7 @@ test "expand: a directory gives every source under it, sorted" {
 
     const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{"src/"});
 
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
+    try testing.expectEqualDeep(@as([]const Source, &.{ main_c, http_cpp }), sources.files);
 }
 
 test "expand: scanning the root skips only the project's own build script, output and Git directory" {
@@ -229,12 +224,13 @@ test "expand: scanning the root skips only the project's own build script, outpu
 
     for ([_][]const u8{ ".", "./", "src/.." }) |root| {
         const sources = try expand(ctx, project, &.{root});
-        try testing.expectEqualDeep(expected, sources.files);
+        try testing.expectEqual(expected.len, sources.files.len);
+        for (expected, sources.files) |path, file| try testing.expectEqualStrings(path, file.path);
         try testing.expectEqualDeep(@as([]const []const u8, &.{"."}), sources.directories);
     }
 
     const explicit = try expand(ctx, project, &.{ ".", "build.c", "!main.c", "!src", "!weld-output" });
-    try testing.expectEqualDeep(@as([]const []const u8, &.{"build.c"}), explicit.files);
+    try testing.expectEqualDeep(@as([]const Source, &.{.{ .path = "build.c", .language = .c }}), explicit.files);
 }
 
 test "expand: a file gives itself" {
@@ -245,7 +241,7 @@ test "expand: a file gives itself" {
 
     const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{"src/main.c"});
 
-    try testing.expectEqualDeep(@as([]const []const u8, &.{main_c}), sources.files);
+    try testing.expectEqualDeep(@as([]const Source, &.{main_c}), sources.files);
     try testing.expectEqual(0, sources.directories.len); // only directory entries give -iquote
 }
 
@@ -257,7 +253,7 @@ test "expand: a file found several times is returned once" {
 
     const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "src/", "src", "./src", "src//net/", "src/main.c", "./src/main.c" });
 
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
+    try testing.expectEqualDeep(@as([]const Source, &.{ main_c, http_cpp }), sources.files);
 }
 
 test "expand: each directory is returned once, in the order of sources" {
@@ -310,7 +306,7 @@ test "expand: an excluded directory and an excluded file are left out" {
 
     const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "src/", "!src/experimental/", "!src/old.c" });
 
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
+    try testing.expectEqualDeep(@as([]const Source, &.{ main_c, http_cpp }), sources.files);
 }
 
 test "expand: an exclude matches however the path is written" {
@@ -321,7 +317,7 @@ test "expand: an exclude matches however the path is written" {
 
     const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "./src", "!src//net/" });
 
-    try testing.expectEqualDeep(@as([]const []const u8, &.{main_c}), sources.files);
+    try testing.expectEqualDeep(@as([]const Source, &.{main_c}), sources.files);
 }
 
 test "expand: a missing exclude is reported" {
@@ -342,5 +338,5 @@ test "expand: a file or directory named on its own is kept, whatever the order" 
 
     const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{ "!src/", "src/main.c", "!src/net/", "src/net/" });
 
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ main_c, http_cpp }), sources.files);
+    try testing.expectEqualDeep(@as([]const Source, &.{ main_c, http_cpp }), sources.files);
 }

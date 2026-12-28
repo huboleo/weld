@@ -62,20 +62,20 @@ pub fn write(ctx: Context, home: Home, project: Project, desc: Description, zig_
         const cpp_tail = try argumentsTail(ctx.arena, desc, target, linked_includes, sources.directories, zig_flags.cpp_files);
 
         for (sources.files) |file| {
-            const is_c = std.mem.eql(u8, std.fs.path.extension(file), ".c");
+            const is_c = file.language == .c;
 
             try json.beginObject();
             try json.objectField("directory");
             try json.write(project.root);
             try json.objectField("file");
-            try json.write(file);
+            try json.write(file.path);
             try json.objectField("arguments");
 
             try json.beginArray();
             try json.write(if (is_c) "clang" else "clang++");
             try json.write(if (is_c) standardFlag(target.c_standard) else standardFlag(target.cpp_standard));
             try json.write("-c");
-            try json.write(file);
+            try json.write(file.path);
 
             // The rest is the same for the whole target, so it gets copied in as ready JSON.
             const tail = if (is_c) c_tail else cpp_tail;
