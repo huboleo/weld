@@ -186,6 +186,9 @@ fn addTarget(b: *Build, options: Options) !*Handle {
             const flags = try stringSlices(b.arena, o.compiler_flags, .{ .function = function, .target = name, .field = "compiler_flags" });
             for (flags, 0..) |flag, i| {
                 if (flag.len == 0) fail("{s}(\"{s}\"): compiler_flags[{d}] is empty", .{ function, name, i });
+                if (flagConflict(flag)) |reason| {
+                    fail("{s}(\"{s}\"): compiler_flags[{d}] contains '{s}', {s}", .{ function, name, i, flag, reason });
+                }
             }
 
             try b.targets.append(b.arena, .{
@@ -296,6 +299,60 @@ fn stringSlices(arena: std.mem.Allocator, list: WeldStrings, origin: Origin) ![]
     return slices;
 }
 
+/// Check each argument independently. Values such as the path after -include are allowed.
+fn flagConflict(flag: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, flag, "@")) return "response files are not supported";
+    if (std.mem.eql(u8, flag, "--")) return "remove the end-of-options marker";
+
+    const option = if (std.mem.cutScalar(u8, flag, '=')) |pair| pair[0] else flag;
+    if (std.mem.eql(u8, option, "-target") or std.mem.eql(u8, option, "--target") or
+        std.mem.eql(u8, option, "-arch") or std.mem.eql(u8, flag, "-m32") or std.mem.eql(u8, flag, "-m64"))
+        return "use target instead";
+    if (std.mem.startsWith(u8, flag, "-I") or std.mem.eql(u8, option, "--include-directory"))
+        return "use includes instead";
+    if (std.mem.eql(u8, option, "-std") or std.mem.eql(u8, option, "--std") or std.mem.eql(u8, flag, "-ansi"))
+        return "use c_standard or cpp_standard instead";
+    if (std.mem.startsWith(u8, flag, "-O") and (flag.len == 2 or std.ascii.isDigit(flag[2]) or
+        std.mem.eql(u8, flag, "-Os") or std.mem.eql(u8, flag, "-Oz") or
+        std.mem.eql(u8, flag, "-Og") or std.mem.eql(u8, flag, "-Ofast")))
+        return "use optimization instead";
+
+    if (std.mem.startsWith(u8, flag, "-x") or std.mem.eql(u8, option, "--language") or
+        std.mem.eql(u8, flag, "-ObjC") or std.mem.eql(u8, flag, "-ObjC++"))
+        return "weld selects the language from the source file";
+    if (std.mem.eql(u8, flag, "-openmp") or std.mem.startsWith(u8, flag, "-object-file-name=")) return null;
+    if (std.mem.startsWith(u8, flag, "-o") or std.mem.eql(u8, option, "--output")) return "weld sets the output path";
+
+    if (std.mem.eql(u8, option, "-Xclang") or std.mem.eql(u8, option, "-Xpreprocessor") or
+        std.mem.startsWith(u8, flag, "-Wp,") or std.mem.eql(u8, option, "--config"))
+        return "pass compiler flags directly";
+    if (std.mem.startsWith(u8, flag, "-print-") or std.mem.startsWith(u8, flag, "--print-"))
+        return "remove the compiler query";
+    for ([_][]const u8{
+        "-###", "-help", "--help", "--help-hidden", "--version", "-dumpmachine", "-dumpversion",
+    }) |query| {
+        if (std.mem.eql(u8, flag, query)) return "remove the compiler query";
+    }
+    if (std.mem.eql(u8, option, "-save-temps") or std.mem.eql(u8, option, "--save-temps"))
+        return "weld manages intermediate files";
+    for ([_][]const u8{
+        "-c",        "-S",        "-E",                    "-fsyntax-only",    "-emit-llvm", "--compile",     "--assemble", "--preprocess",
+        "-emit-ast", "-emit-cir", "-emit-interface-stubs", "-emit-merged-ifs", "--analyze",  "-fdriver-only",
+    }) |mode| {
+        if (std.mem.eql(u8, flag, mode)) return "weld sets the compilation mode";
+    }
+    for ([_][]const u8{ "-MF", "-MT", "-MQ", "-MJ" }) |prefix| {
+        if (std.mem.startsWith(u8, flag, prefix)) return "weld manages dependency files";
+    }
+    for ([_][]const u8{
+        "-M",             "-MM",                 "-MD",                  "-MMD",                      "-MG", "-MP", "-MV",
+        "--dependencies", "--user-dependencies", "--write-dependencies", "--write-user-dependencies",
+    }) |dep| {
+        if (std.mem.eql(u8, flag, dep)) return "weld manages dependency files";
+    }
+    return null;
+}
+
 /// Zero means the script left the field out.
 fn toEnum(comptime E: type, number: c_uint, default: E, origin: Origin) E {
     if (number == 0) return default;
@@ -380,5 +437,33 @@ test "target and optimization values match build.h" {
             };
             try std.testing.expectEqual(@field(c, prefix ++ suffix), @backingInt(@field(E, name)));
         }
+    }
+}
+
+test "compiler flags: reject options owned by weld, including joined values" {
+    for ([_][]const u8{
+        "-target",            "--target",        "--target=x86_64-linux", "-std=c99",          "--std=c++20",                "-ansi",
+        "-O",                 "-O0",             "-O3",                   "-Og",               "-Os",                        "-Oz",
+        "-Ofast",             "-x",              "-xc++",                 "-c",                "-S",                         "-E",
+        "-fsyntax-only",      "-emit-llvm",      "-o",                    "-oapp.o",           "--output=app.o",             "-M",
+        "-MM",                "-MD",             "-MMD",                  "-MF",               "-MFapp.d",                   "-MTapp",
+        "-MQapp",             "-MJapp.json",     "-MG",                   "-MP",               "-MV",                        "--write-dependencies",
+        "--",                 "@flags.rsp",      "-I",                    "-Ivendor",          "--include-directory=vendor", "-arch",
+        "-m32",               "-m64",            "-Xclang",               "-Xclang=-ast-dump", "-Xpreprocessor",             "-Wp,-MD,other.d",
+        "--config=flags.cfg", "-###",            "--help",                "--version",         "-dumpmachine",               "-dumpversion",
+        "-print-search-dirs", "--print-targets", "-save-temps",           "-save-temps=obj",   "--analyze",                  "-emit-ast",
+        "-fdriver-only",
+    }) |flag| {
+        try std.testing.expect(flagConflict(flag) != null);
+    }
+}
+
+test "compiler flags: leave other options and their arguments alone" {
+    for ([_][]const u8{
+        "-Wall",    "-Wextra",               "-Werror",  "-fPIC",    "-mcpu=native", "-march=armv8-a",
+        "-isystem", "my headers",            "-include", "config.h", "-DNAME=a;b",   "-DOPT=-O3",
+        "-openmp",  "-object-file-name=app", "-unknown", "-iquote",  "-idirafter",   "-fsanitize=address",
+    }) |flag| {
+        try std.testing.expect(flagConflict(flag) == null);
     }
 }

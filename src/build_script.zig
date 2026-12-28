@@ -647,6 +647,7 @@ test "runtime: invalid target, optimization and compiler flags are reported at d
         .{ ".target = { .abi = 99 }", "target.abi has an unknown value 99" },
         .{ ".optimization = 99", "optimization has an unknown value 99" },
         .{ ".compiler_flags = WELD_LIST(\"-Wall\", \"\")", "compiler_flags[1] is empty" },
+        .{ ".compiler_flags = WELD_LIST(\"-Wall\", \"-O2\")", "compiler_flags[1] contains '-O2', use optimization instead" },
         .{ ".compiler_flags = WELD_LIST(NULL)", "compiler_flags[0] is NULL" },
         .{ ".compiler_flags = { .count = 1 }", "compiler_flags.items is NULL but count is 1" },
     };
