@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const paths = @import("paths.zig");
 const context = @import("context.zig");
@@ -15,24 +16,46 @@ pub const Resolved = struct {
 
 const Target = struct {
     name: []const u8,
+    output_path: []const u8,
     kind: description.Target.Kind,
-    triple: []const u8,
+    platform: Platform,
     optimization: ?[]const u8,
     compiler_flags: []const []const u8,
     sources: Sources,
     include_args: []const []const u8,
     standards: std.EnumArray(Project.Language, []const u8),
     libraries: []const u32,
+
+    fn finalPath(target: Target, arena: std.mem.Allocator, out_dir: []const u8) ![]const u8 {
+        const path = try arena.dupe(u8, target.output_path);
+        std.mem.replaceScalar(u8, path, '/', std.fs.path.sep);
+        std.mem.replaceScalar(u8, path, '\\', std.fs.path.sep);
+        const name = std.fs.path.basename(path);
+        const p = target.platform;
+        const filename = switch (target.kind) {
+            .executable => try std.mem.concat(arena, u8, &.{
+                name, p.os.exeFileExt(p.arch),
+            }),
+            .library => try std.mem.concat(arena, u8, &.{
+                p.os.libPrefix(p.abi), name, p.os.staticLibSuffix(p.abi),
+            }),
+        };
+        const dir = if (target.kind == .library) "lib" else "bin";
+        return std.fs.path.join(arena, &.{ out_dir, dir, std.fs.path.dirname(path) orelse "", filename });
+    }
 };
 
 pub fn resolve(ctx: Context, project: Project, desc: Description) !Resolved {
     const targets = try ctx.arena.alloc(Target, desc.targets.len);
     for (targets, desc.targets, 0..) |*resolved, target, index| {
         const sources = try paths.expand(ctx, project, try desc.strings(ctx.arena, target.sources));
+        const name = target.name.slice(desc.string_bytes);
+        const output_path = target.output_path.slice(desc.string_bytes);
         resolved.* = .{
-            .name = target.name.slice(desc.string_bytes),
+            .name = name,
+            .output_path = if (output_path.len == 0) name else output_path,
             .kind = target.kind,
-            .triple = targetTriple(target.target),
+            .platform = .init(target.target),
             .optimization = switch (target.optimization) {
                 .unset => null,
                 inline else => |level| "-" ++ @tagName(level),
@@ -51,26 +74,80 @@ pub fn resolve(ctx: Context, project: Project, desc: Description) !Resolved {
     return .{ .targets = targets };
 }
 
-fn targetTriple(target: description.TargetTriple) []const u8 {
-    return switch (target.arch) {
-        .unset => Zig.host_target,
-        inline else => |arch| switch (target.os) {
+const Platform = struct {
+    arch: std.Target.Cpu.Arch,
+    os: std.Target.Os.Tag,
+    abi: std.Target.Abi,
+
+    fn init(target: description.TargetTriple) Platform {
+        const arch: std.Target.Cpu.Arch = switch (target.arch) {
+            .unset => return .{ .arch = builtin.cpu.arch, .os = builtin.os.tag, .abi = builtin.abi },
+            inline else => |a| @field(std.Target.Cpu.Arch, @tagName(a)),
+        };
+        const os: std.Target.Os.Tag = switch (target.os) {
             .unset => unreachable,
-            inline else => |os| tripleFor(arch, os, target.abi),
-        },
-    };
+            inline else => |o| @field(std.Target.Os.Tag, @tagName(o)),
+        };
+        return .{
+            .arch = arch,
+            .os = os,
+            .abi = switch (target.abi) {
+                .unset => std.Target.Abi.default(arch, os),
+                inline else => |a| @field(std.Target.Abi, @tagName(a)),
+            },
+        };
+    }
+
+    pub fn triple(p: Platform, arena: std.mem.Allocator) ![]const u8 {
+        return std.fmt.allocPrint(arena, "{s}-{s}-{s}", .{ @tagName(p.arch), @tagName(p.os), @tagName(p.abi) });
+    }
+};
+
+pub const TargetOutputs = struct {
+    final_path: []const u8,
+    /// Same order as sources.files.
+    objects: []const []const u8,
+};
+
+/// Only builds need output paths. Planning never creates directories.
+pub fn planOutputs(ctx: Context, project: Project, resolved: Resolved) ![]const TargetOutputs {
+    const arena = ctx.arena;
+    const outputs = try arena.alloc(TargetOutputs, resolved.targets.len);
+    var files: OutputFiles = .empty;
+    for (resolved.targets, outputs) |target, *output| {
+        const final = try target.finalPath(arena, project.out_dir);
+        try reserve(ctx, &files, final, target.name);
+        const objects = try arena.alloc([]const u8, target.sources.files.len);
+        for (target.sources.files, objects) |source, *object| {
+            if (!description.isValidOutputPath(source.path)) {
+                try ctx.err.print("target '{s}': source '{s}' must be inside the project\n", .{ target.name, source.path });
+                return error.AlreadyReported;
+            }
+            const relative = try std.mem.concat(arena, u8, &.{ source.path, ".o" });
+            object.* = try std.fs.path.join(arena, &.{ project.out_dir, "obj", target.name, relative });
+            try reserve(ctx, &files, object.*, target.name);
+        }
+        output.* = .{ .final_path = final, .objects = objects };
+    }
+    return outputs;
 }
 
-fn tripleFor(comptime arch: description.Arch, comptime os: description.Os, abi: description.Abi) []const u8 {
-    const prefix = @tagName(arch) ++ "-" ++ @tagName(os) ++ "-";
-    const zig_arch = @field(std.Target.Cpu.Arch, @tagName(arch));
-    const zig_os = @field(std.Target.Os.Tag, @tagName(os));
-    const default_abi = comptime std.Target.Abi.default(zig_arch, zig_os);
+const OutputFiles = std.StringHashMapUnmanaged(enum { file, directory });
 
-    return switch (abi) {
-        .unset => prefix ++ @tagName(default_abi),
-        inline else => |a| prefix ++ @tagName(a),
-    };
+fn reserve(ctx: Context, files: *OutputFiles, path: []const u8, target: []const u8) !void {
+    const key = try std.ascii.allocLowerString(ctx.arena, path);
+    var part: []const u8 = key;
+    while (true) {
+        const entry = try files.getOrPut(ctx.arena, part);
+        const is_file = part.len == key.len;
+        if (entry.found_existing) {
+            if (!is_file and entry.value_ptr.* == .directory) break;
+            try ctx.err.print("target '{s}': output conflict at '{s}'\n", .{ target, path[0..part.len] });
+            return error.AlreadyReported;
+        }
+        entry.value_ptr.* = if (is_file) .file else .directory;
+        part = std.fs.path.dirname(part) orelse break;
+    }
 }
 
 /// Private includes come first. Walk breadth first so nearer libraries win when headers share a name.
@@ -131,12 +208,12 @@ test "resolve: omitted targets use the host and custom targets default only the 
     });
 
     const targets = (try resolve(ctx, Project.forTests(t.tmp.dir, .c), desc)).targets;
-    try testing.expectEqualStrings(Zig.host_target, targets[0].triple);
-    try testing.expectEqualStrings("x86_64-linux-musl", targets[1].triple);
-    try testing.expectEqualStrings("arm-linux-musleabihf", targets[2].triple);
-    try testing.expectEqualStrings("x86_64-windows-gnu", targets[3].triple);
-    try testing.expectEqualStrings("aarch64-macos-none", targets[4].triple);
-    try testing.expectEqualStrings("x86_64-linux-gnu", targets[5].triple);
+    try testing.expectEqualStrings(Zig.host_target, try targets[0].platform.triple(ctx.arena));
+    try testing.expectEqualStrings("x86_64-linux-musl", try targets[1].platform.triple(ctx.arena));
+    try testing.expectEqualStrings("arm-linux-musleabihf", try targets[2].platform.triple(ctx.arena));
+    try testing.expectEqualStrings("x86_64-windows-gnu", try targets[3].platform.triple(ctx.arena));
+    try testing.expectEqualStrings("aarch64-macos-none", try targets[4].platform.triple(ctx.arena));
+    try testing.expectEqualStrings("x86_64-linux-gnu", try targets[5].platform.triple(ctx.arena));
 }
 
 test "resolve: optimization and compiler flags belong to each target" {
@@ -230,4 +307,97 @@ test "resolve: includes follow search order and a shared library contributes onl
     }), targets[0].include_args);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "-I", "internal/", "-I", "ui/", "-I", "math/" }), targets[1].include_args);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "-I", "math/" }), targets[3].include_args);
+}
+
+test "finalPath: only the filename follows the target platform" {
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    const project = Project.forTests(t.tmp.dir, .c);
+    const windows: description.TargetTriple = .{ .arch = .x86_64, .os = .windows };
+    const desc = try description.fromText(ctx.arena, &.{
+        .{ .name = "app", .target = windows },
+        .{ .name = "win", .target = windows, .kind = .library, .output_path = "tools/math" },
+        .{ .name = "unix", .kind = .library, .output_path = "tools\\math", .target = .{ .arch = .arm, .os = .linux } },
+    });
+    const targets = (try resolve(ctx, project, desc)).targets;
+    const sep = std.fs.path.sep_str;
+    try testing.expectEqualStrings("bin" ++ sep ++ "app.exe", try targets[0].finalPath(ctx.arena, ""));
+    try testing.expectEqualStrings("lib" ++ sep ++ "tools" ++ sep ++ "math.lib", try targets[1].finalPath(ctx.arena, ""));
+    try testing.expectEqualStrings("lib" ++ sep ++ "tools" ++ sep ++ "libmath.a", try targets[2].finalPath(ctx.arena, ""));
+}
+
+test "planOutputs: mirror sources under each target without creating directories" {
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    var project = Project.forTests(t.tmp.dir, .c);
+    project.root = try project.dir.realPathFileAlloc(ctx.io, ".", ctx.arena);
+    try project.dir.createDirPath(ctx.io, "src");
+    try project.dir.createDirPath(ctx.io, "other");
+    for ([_][]const u8{ "src/main.c", "src/main.cpp", "other/main.c" }) |path| {
+        try project.dir.writeFile(ctx.io, .{ .sub_path = path, .data = "" });
+    }
+    const absolute = try std.fs.path.join(ctx.arena, &.{ project.root, "src", "main.c" });
+    const desc = try description.fromText(ctx.arena, &.{
+        .{ .sources = &.{ "src", "other" }, .output_path = "tools/demo", .target = .{ .arch = .x86_64, .os = .linux } },
+        .{ .name = "test", .sources = &.{absolute} },
+    });
+    const outputs = try planOutputs(ctx, project, try resolve(ctx, project, desc));
+    const join = std.fs.path.join;
+    try testing.expectEqualStrings(try join(ctx.arena, &.{ "weld-out", "bin", "tools", "demo" }), outputs[0].final_path);
+    const app = try join(ctx.arena, &.{ "weld-out", "obj", "app" });
+    try testing.expectEqualStrings(try join(ctx.arena, &.{ app, "other", "main.c.o" }), outputs[0].objects[0]);
+    try testing.expectEqualStrings(try join(ctx.arena, &.{ app, "src", "main.c.o" }), outputs[0].objects[1]);
+    try testing.expectEqualStrings(try join(ctx.arena, &.{ app, "src", "main.cpp.o" }), outputs[0].objects[2]);
+    try testing.expectEqualStrings(try join(ctx.arena, &.{ "weld-out", "obj", "test", "src", "main.c.o" }), outputs[1].objects[0]);
+    try testing.expect(!try context.existsIn(ctx, project.dir, project.out_dir));
+}
+test "planOutputs: external sources remain available to the editor" {
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    try t.tmp.dir.writeFile(ctx.io, .{ .sub_path = "outside.c", .data = "" });
+    try t.tmp.dir.createDirPath(ctx.io, "project");
+    var dir = try t.tmp.dir.openDir(ctx.io, "project", .{});
+    defer dir.close(ctx.io);
+    var project = Project.forTests(dir, .c);
+    project.root = try dir.realPathFileAlloc(ctx.io, ".", ctx.arena);
+    const absolute = try t.tmp.dir.realPathFileAlloc(ctx.io, "outside.c", ctx.arena);
+    for ([_][]const u8{ "../outside.c", absolute }) |source| {
+        const desc = try description.fromText(ctx.arena, &.{.{ .sources = &.{source} }});
+        const resolved = try resolve(ctx, project, desc);
+        try testing.expectError(error.AlreadyReported, planOutputs(ctx, project, resolved));
+    }
+}
+
+test "planOutputs: final paths must be unique after platform naming" {
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    const project = Project.forTests(t.tmp.dir, .c);
+    const linux: description.TargetTriple = .{ .arch = .x86_64, .os = .linux };
+    const windows: description.TargetTriple = .{ .arch = .x86_64, .os = .windows };
+    const app: description.TextTarget = .{ .target = linux, .output_path = "tools/app.exe" };
+    for ([_]description.TextTarget{
+        .{ .name = "win", .target = windows, .output_path = "tools\\app" },
+        .{ .name = "parent", .target = linux, .output_path = "tools" },
+        .{ .name = "child", .target = linux, .output_path = "tools/app.exe/a" },
+    }) |other| {
+        const desc = try description.fromText(ctx.arena, &.{ app, other });
+        try testing.expectError(error.AlreadyReported, planOutputs(ctx, project, try resolve(ctx, project, desc)));
+    }
+}
+
+test "planOutputs: absolute and relative spellings produce one object" {
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    var project = Project.forTests(t.tmp.dir, .c);
+    project.root = try project.dir.realPathFileAlloc(ctx.io, ".", ctx.arena);
+    try project.dir.writeFile(ctx.io, .{ .sub_path = "main.c", .data = "" });
+    const absolute = try std.fs.path.join(ctx.arena, &.{ project.root, "main.c" });
+    const desc = try description.fromText(ctx.arena, &.{.{ .sources = &.{ absolute, "main.c" } }});
+    const outputs = try planOutputs(ctx, project, try resolve(ctx, project, desc));
+    try testing.expectEqual(1, outputs[0].objects.len);
 }

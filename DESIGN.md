@@ -168,19 +168,20 @@ name from the first word only.
 1. weld finds the source files of every target. If one is missing, it stops here, before anything is
    written.
 2. The first entry is the build script, so clangd works in `build.c` too.
-3. Then every source file gets an entry with its language standard, the target's include folders, the
-   public ones of the libraries it links, its source folders and Zig's own flags. The source folders
-   are passed as `-iquote`, so `#include "net/http.h"` works from any file in the target.
+3. Each source entry uses its target's language standard, explicit optimization level (if any),
+   compiler flags and include folders. It also gets the public includes of linked libraries and
+   Zig's own flags. Source folders are passed as `-iquote`, so `#include "net/http.h"` works from
+   any file in the target.
 4. The JSON is made in chunks of about 64 KB, and each one is compared with the old file. At the first
    difference weld starts a temporary file, which replaces the old one at the end. If there is no
    difference, nothing is written, so clangd doesn't reload the file for nothing.
 
 Step 4 is in `src/FileUpdate.zig`, which can be used for other files too.
 
-Zig's own flags are the paths of its libc and libc++ headers and some defines. `src/zig_flags.zig` gets
-them from a dry run of `zig cc` and `zig c++` and saves them in weld's home. Zig is only asked again if
-its version, its location or the target changes. weld passes the same explicit host target to these
-dry runs and to the compiler when building the runner.
+For now, clangd uses the host triple for both the build script and project sources, even when a
+target specifies another platform. `src/zig_flags.zig` gets Clang's target spelling, libc and libc++
+header paths and defines from dry runs of `zig cc` and `zig c++`. weld checks the host triple, Zig's
+version and library path before reusing the cached flags.
 
 ## Files on disk
 

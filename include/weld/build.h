@@ -98,6 +98,9 @@ typedef struct {
     weld_optimization optimization;
     // Optional. One nonempty argument per entry, in order, for this target's C and C++ sources.
     weld_strings compiler_flags;
+    // Optional. Relative to bin/ for executables or lib/ for libraries, e.g. "linux/app".
+    // Defaults to name. Weld adds the platform prefix and extension to the last component.
+    const char* output_path;
 } weld_executable_options;
 
 // The fields of weld_executable_options, plus public_includes.
@@ -113,6 +116,7 @@ typedef struct {
     weld_target target;
     weld_optimization optimization;
     weld_strings compiler_flags;
+    const char* output_path;
 } weld_library_options;
 
 typedef struct weld_executable weld_executable;

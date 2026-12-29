@@ -48,8 +48,8 @@ pub fn write(ctx: Context, home: Home, project: Project, resolved: resolve.Resol
 
     for (resolved.targets) |target| {
         const sources = target.sources;
-        const c_tail = try argumentsTail(ctx.arena, target.include_args, zig_flags.c_files);
-        const cpp_tail = try argumentsTail(ctx.arena, target.include_args, zig_flags.cpp_files);
+        const c_tail = try argumentsTail(ctx.arena, target.include_args, target.compiler_flags, zig_flags.c_files);
+        const cpp_tail = try argumentsTail(ctx.arena, target.include_args, target.compiler_flags, zig_flags.cpp_files);
 
         for (sources.files) |file| {
             const is_c = file.language == .c;
@@ -64,6 +64,7 @@ pub fn write(ctx: Context, home: Home, project: Project, resolved: resolve.Resol
             try json.beginArray();
             try json.write(if (is_c) "clang" else "clang++");
             try json.write(target.standards.get(file.language));
+            if (target.optimization) |flag| try json.write(flag);
             try json.write("-c");
             try json.write(file.path);
 
@@ -96,7 +97,7 @@ pub fn write(ctx: Context, home: Home, project: Project, resolved: resolve.Resol
 /// The arguments after the file, the same for every file of `target` in one language. Returned as
 /// ready JSON values without the surrounding brackets, so `write` can copy them into each file's
 /// array, e.g. `"-I","include/","-iquote","src"`.
-fn argumentsTail(arena: std.mem.Allocator, include_args: []const []const u8, zig_flags: []const []const u8) ![]const u8 {
+fn argumentsTail(arena: std.mem.Allocator, include_args: []const []const u8, compiler_flags: []const []const u8, zig_flags: []const []const u8) ![]const u8 {
     // Its own writer, so the tail is built once per target, not once per file.
     var bytes: std.Io.Writer.Allocating = .init(arena);
     var json: std.json.Stringify = .{ .writer = &bytes.writer };
@@ -104,6 +105,7 @@ fn argumentsTail(arena: std.mem.Allocator, include_args: []const []const u8, zig
     try json.beginArray();
 
     for (include_args) |arg| try json.write(arg);
+    for (compiler_flags) |flag| try json.write(flag);
     for (zig_flags) |flag| try json.write(flag);
     try json.endArray();
 
@@ -175,6 +177,15 @@ test "write: the standards come from the target" {
 
     target.sources = &.{"main.cpp"};
     try expectArguments(&.{ "clang++", "-std=c++20", "-c", "main.cpp" }, &.{target});
+}
+
+test "write: explicit optimization and compiler flags keep argument boundaries and order" {
+    var target = testTarget(&.{"main.c"}, &.{});
+    target.optimization = .O0;
+    target.compiler_flags = &.{ "-Wall", "-DNAME=two words", "-Wall" };
+    try expectArguments(&.{
+        "clang", "-std=gnu17", "-O0", "-c", "main.c", "-Wall", "-DNAME=two words", "-Wall",
+    }, &.{target});
 }
 
 test "write: every include gets its own -I, in order" {

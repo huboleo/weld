@@ -19,7 +19,8 @@ pub const Sources = struct {
 
 /// Finds the source files that `paths` stand for: a file stands for itself, a directory for
 /// every source under it, recursively. A path starting with `!` is left out of the directories,
-/// but a file named on its own is always kept. Paths are relative to the project root.
+/// but a file named on its own is always kept. Paths are relative to the project root
+/// unless they are on another drive.
 pub fn expand(ctx: Context, project: Project, paths: []const []const u8) !Sources {
     const dir = project.dir;
     const skip_at_root = [_][]const u8{ Project.script_names.get(project.language), "weld-out", ".git" };
@@ -38,7 +39,7 @@ pub fn expand(ctx: Context, project: Project, paths: []const []const u8) !Source
             },
             else => return err,
         };
-        try excluded.append(ctx.arena, try std.fs.path.resolveAlloc(ctx.arena, &.{excluded_path}));
+        try excluded.append(ctx.arena, try normalize(ctx, project, excluded_path));
     }
 
     for (paths) |path| {
@@ -53,10 +54,10 @@ pub fn expand(ctx: Context, project: Project, paths: []const []const u8) !Source
         };
 
         if (stat.kind == .directory) {
-            const directory = try std.fs.path.resolveAlloc(ctx.arena, &.{path});
+            const directory = try normalize(ctx, project, path);
             if (contains(directories.items, directory)) continue;
             try directories.append(ctx.arena, directory);
-            const at_root = std.mem.eql(u8, directory, ".") or std.mem.eql(u8, directory, project.root);
+            const at_root = std.mem.eql(u8, directory, ".");
 
             var sub_dir = try dir.openDir(ctx.io, path, .{ .iterate = true });
             defer sub_dir.close(ctx.io);
@@ -69,14 +70,14 @@ pub fn expand(ctx: Context, project: Project, paths: []const []const u8) !Source
                 if (at_root and contains(&skip_at_root, entry.path)) continue;
                 switch (entry.kind) {
                     .directory => {
-                        const dir_path = try std.fs.path.resolveAlloc(ctx.arena, &.{ path, entry.path });
+                        const dir_path = try std.fs.path.resolveAlloc(ctx.arena, &.{ directory, entry.path });
                         // Entered only here, so an excluded directory is never read.
                         if (!contains(excluded.items, dir_path)) try walker.enter(ctx.io, entry);
                     },
                     .file => {
                         // Checked first, so only sources get a path built.
                         const language = sourceLanguage(entry.path) orelse continue;
-                        const file = try std.fs.path.resolveAlloc(ctx.arena, &.{ path, entry.path });
+                        const file = try std.fs.path.resolveAlloc(ctx.arena, &.{ directory, entry.path });
                         if (!contains(excluded.items, file)) try files.append(ctx.arena, .{ .path = file, .language = language });
                     },
                     else => {},
@@ -87,7 +88,7 @@ pub fn expand(ctx: Context, project: Project, paths: []const []const u8) !Source
                 try ctx.err.print("source '{s}' has an unsupported file type\n", .{path});
                 return error.AlreadyReported;
             };
-            const file = try std.fs.path.resolveAlloc(ctx.arena, &.{path});
+            const file = try normalize(ctx, project, path);
             try files.append(ctx.arena, .{ .path = file, .language = language });
         }
     }
@@ -98,6 +99,12 @@ pub fn expand(ctx: Context, project: Project, paths: []const []const u8) !Source
         .files = removeDuplicates(files.items),
         .directories = directories.items,
     };
+}
+
+fn normalize(ctx: Context, project: Project, path: []const u8) ![]const u8 {
+    if (!std.fs.path.isAbsolute(path)) return std.fs.path.resolveAlloc(ctx.arena, &.{path});
+    const relative = try std.fs.path.relativeAlloc(ctx.arena, project.root, ctx.environ, project.root, path);
+    return if (relative.len == 0) "." else relative;
 }
 
 fn contains(list: []const []const u8, path: []const u8) bool {
@@ -202,6 +209,25 @@ test "expand: a directory gives every source under it, sorted" {
     const sources = try expand(ctx, Project.forTests(t.tmp.dir, .c), &.{"src/"});
 
     try testing.expectEqualDeep(@as([]const Source, &.{ main_c, http_cpp }), sources.files);
+}
+
+test "expand: absolute and relative sources and exclusions use the same paths" {
+    var t: context.TestContext = .init();
+    defer t.deinit();
+    const ctx = t.context();
+    var project = Project.forTests(t.tmp.dir, .c);
+    project.root = try project.dir.realPathFileAlloc(ctx.io, ".", ctx.arena);
+    try createFiles(project.dir, &.{ "src/main.c", "src/net/http.cpp", "build.c" });
+    const src = try std.fs.path.join(ctx.arena, &.{ project.root, "src" });
+    const file = try std.fs.path.join(ctx.arena, &.{ src, "main.c" });
+    const exclude = try std.mem.concat(ctx.arena, u8, &.{ "!", src, std.fs.path.sep_str, "net" });
+    const sources = try expand(ctx, project, &.{ src, "src", file, "src/main.c", exclude });
+    try testing.expectEqualDeep(@as([]const Source, &.{main_c}), sources.files);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"src"}), sources.directories);
+
+    const root = try expand(ctx, project, &.{ project.root, "!src/net" });
+    try testing.expectEqualStrings(".", root.directories[0]);
+    try testing.expectEqualDeep(@as([]const Source, &.{main_c}), root.files);
 }
 
 test "expand: scanning the root skips only the project's own build script, output and Git directory" {

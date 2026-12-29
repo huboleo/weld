@@ -41,8 +41,17 @@ pub const Description = struct {
             return error.InvalidDescription;
         }
 
-        for (desc.targets) |target| {
+        for (desc.targets, 0..) |target, i| {
             if (@backingInt(target.name) >= desc.string_bytes.len) return error.InvalidDescription;
+            const name = target.name.slice(desc.string_bytes);
+            if (name.len == 0 or !isValidName(name)) return error.InvalidDescription;
+            for (desc.targets[0..i]) |previous| {
+                if (std.ascii.eqlIgnoreCase(previous.name.slice(desc.string_bytes), name)) return error.InvalidDescription;
+            }
+
+            if (@backingInt(target.output_path) >= desc.string_bytes.len) return error.InvalidDescription;
+            const output_path = target.output_path.slice(desc.string_bytes);
+            if (output_path.len != 0 and !isValidOutputPath(output_path)) return error.InvalidDescription;
 
             try desc.checkList(target.sources, desc.string_bytes.len);
             try desc.checkList(target.includes, desc.string_bytes.len);
@@ -89,6 +98,7 @@ pub const Target = extern struct {
     target: TargetTriple,
     optimization: Optimization,
     compiler_flags: List,
+    output_path: String,
 
     pub const Kind = enum(u32) { executable, library };
 };
@@ -149,6 +159,16 @@ pub fn isValidName(name: []const u8) bool {
     return !std.mem.startsWith(u8, name, ".") and !std.mem.startsWith(u8, name, "-");
 }
 
+/// Reject drive prefixes and traversal on every host, including in cached descriptions.
+pub fn isValidOutputPath(path: []const u8) bool {
+    if (std.mem.findScalar(u8, path, ':') != null) return false;
+    var parts = std.mem.splitAny(u8, path, "/\\");
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
 /// For tests: a target with its text instead of positions, so tests can write targets directly.
 /// The defaults are an executable named "app" with the runtime's default standards.
 pub const TextTarget = struct {
@@ -163,6 +183,7 @@ pub const TextTarget = struct {
     target: TargetTriple = .{},
     optimization: Optimization = .unset,
     compiler_flags: []const []const u8 = &.{},
+    output_path: []const u8 = "",
 };
 
 /// Builds a test description through the same StringTable as the runtime.
@@ -182,6 +203,7 @@ pub fn fromText(arena: std.mem.Allocator, targets: []const TextTarget) !Descript
             .target = target.target,
             .optimization = target.optimization,
             .compiler_flags = try table.addStringList(arena, target.compiler_flags),
+            .output_path = try table.addString(arena, target.output_path),
         };
     }
     return .{ .string_bytes = table.bytes.items, .lists = table.lists.items, .targets = records };
@@ -204,6 +226,7 @@ pub fn toText(arena: std.mem.Allocator, desc: Description) ![]const TextTarget {
             .target = target.target,
             .optimization = target.optimization,
             .compiler_flags = try desc.strings(arena, target.compiler_flags),
+            .output_path = target.output_path.slice(desc.string_bytes),
         };
     }
     return texts;
@@ -254,6 +277,7 @@ test "fromText and toText: a description survives the trip through the table" {
     const targets = [_]TextTarget{
         .{
             .name = "app",
+            .output_path = "linux/app",
             .libraries = &.{1},
             .sources = &.{"src/"},
             .includes = &.{"include/"},
@@ -292,7 +316,7 @@ test "check: text that doesn't end with a 0" {
 test "check: a position outside its array" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    // string_bytes: "app\0src/\0" (9 bytes). lists: sources [1, 4], includes [0], public_includes [0], libraries [0], compiler_flags [0].
+    // string_bytes: "app\0src/\0\0" (10 bytes). lists: sources [1, 4], includes [0], public_includes [0], libraries [0], compiler_flags [0].
     const valid: Description = try fromText(arena.allocator(), &.{.{ .sources = &.{"src/"} }});
     var desc = valid;
     var targets = [1]Target{valid.targets[0]};
@@ -313,8 +337,12 @@ test "check: a position outside its array" {
     try testing.expectError(error.InvalidDescription, desc.check());
     targets[0] = valid.targets[0];
 
-    // A name past the end of the text.
-    targets[0].name = @fromBackingInt(9);
+    const past_end: u32 = @intCast(desc.string_bytes.len);
+    targets[0].name = @fromBackingInt(past_end);
+    try testing.expectError(error.InvalidDescription, desc.check());
+    targets[0] = valid.targets[0];
+
+    targets[0].output_path = @fromBackingInt(past_end);
     try testing.expectError(error.InvalidDescription, desc.check());
     targets[0] = valid.targets[0];
 
@@ -329,7 +357,7 @@ test "check: a position outside its array" {
     lists[0] = 1;
 
     // A list item past the end of the text.
-    lists[1] = 9;
+    lists[1] = past_end;
     try testing.expectError(error.InvalidDescription, desc.check());
 }
 
@@ -354,10 +382,17 @@ test "check: an enum value that doesn't exist" {
     try testing.expectError(error.InvalidDescription, desc.check());
 }
 
-test "check: incomplete target or empty compiler argument" {
+test "check: invalid target name, output path, platform or compiler argument" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     for ([_]TextTarget{
+        .{ .name = "" },
+        .{ .name = "../app" },
+        .{ .output_path = "/app" },
+        .{ .output_path = "C:\\app" },
+        .{ .output_path = "linux/../app" },
+        .{ .output_path = "linux\\..\\app" },
+        .{ .output_path = "linux/" },
         .{ .target = .{ .arch = .arm } },
         .{ .target = .{ .abi = .gnu } },
         .{ .compiler_flags = &.{ "-Wall", "" } },
@@ -371,5 +406,15 @@ test "check: a link to a target that doesn't exist" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const desc = try fromText(arena.allocator(), &.{.{ .libraries = &.{1} }});
+    try testing.expectError(error.InvalidDescription, desc.check());
+}
+
+test "check: target names are unique across kinds and output paths, ignoring case" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const desc = try fromText(arena.allocator(), &.{
+        .{ .name = "app" },
+        .{ .name = "APP", .kind = .library, .output_path = "other" },
+    });
     try testing.expectError(error.InvalidDescription, desc.check());
 }

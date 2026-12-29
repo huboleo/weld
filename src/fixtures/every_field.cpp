@@ -12,6 +12,7 @@ void build(weld::Build& b) {
         .target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu },
         .optimization = weld::Optimization::O0,
         .compiler_flags = {"-Wall", "-DNAME=two words"},
+        .output_path = "linux/app",
     });
 
     auto shapes = b.add_library({
@@ -24,6 +25,7 @@ void build(weld::Build& b) {
         .target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu },
         .optimization = weld::Optimization::Os,
         .compiler_flags = {"-include", "my header.h"},
+        .output_path = "linux/geometry",
     });
 
     auto math = b.add_library({
@@ -36,6 +38,7 @@ void build(weld::Build& b) {
         .target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu },
         .optimization = weld::Optimization::O3,
         .compiler_flags = {"-Wextra", "-Wall", "-Wextra"},
+        .output_path = "linux/numbers",
     });
 
     shapes.link(math);

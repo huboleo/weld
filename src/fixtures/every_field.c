@@ -14,6 +14,7 @@ void build(weld_build* b) {
         .target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU },
         .optimization = WELD_OPTIMIZATION_O0,
         .compiler_flags = WELD_LIST("-Wall", "-DNAME=two words"),
+        .output_path = "linux/app",
     };
     weld_executable* tool = weld_add_executable(b, &tool_options);
 
@@ -27,6 +28,7 @@ void build(weld_build* b) {
         .target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU },
         .optimization = WELD_OPTIMIZATION_Os,
         .compiler_flags = WELD_LIST("-include", "my header.h"),
+        .output_path = "linux/geometry",
     };
     weld_library* shapes = weld_add_library(b, &shapes_options);
 
@@ -40,6 +42,7 @@ void build(weld_build* b) {
         .target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU },
         .optimization = WELD_OPTIMIZATION_O3,
         .compiler_flags = WELD_LIST("-Wextra", "-Wall", "-Wextra"),
+        .output_path = "linux/numbers",
     };
     weld_library* math = weld_add_library(b, &math_options);
 

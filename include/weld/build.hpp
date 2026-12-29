@@ -75,6 +75,7 @@ struct ExecutableOptions {
     Target target = {};
     Optimization optimization = {};
     std::vector<std::string> compiler_flags = {};
+    std::string output_path = {};
 };
 
 // The fields of ExecutableOptions, plus public_includes (see weld_library_options in build.h).
@@ -88,6 +89,7 @@ struct LibraryOptions {
     Target target = {};
     Optimization optimization = {};
     std::vector<std::string> compiler_flags = {};
+    std::string output_path = {};
 };
 
 class Library {
@@ -170,6 +172,7 @@ class Build {
             .target = internal::c_target(options.target),
             .optimization = static_cast<weld_optimization>(options.optimization),
             .compiler_flags = compiler_flags.get(),
+            .output_path = internal::c_name(options.output_path),
         };
         return Executable(weld_add_executable(raw_, &c));
     }
@@ -189,6 +192,7 @@ class Build {
             .target = internal::c_target(options.target),
             .optimization = static_cast<weld_optimization>(options.optimization),
             .compiler_flags = compiler_flags.get(),
+            .output_path = internal::c_name(options.output_path),
         };
         return Library(weld_add_library(raw_, &c));
     }

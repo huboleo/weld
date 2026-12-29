@@ -641,10 +641,11 @@ test "runtime: a target without sources is reported" {
     , "weld_add_executable(\"app\"): sources is missing\n");
 }
 
-test "runtime: invalid target, optimization and compiler flags are reported at declaration" {
+test "runtime: invalid target options are reported at declaration" {
     const cases = .{
         .{ ".target = { .os = WELD_OS_LINUX }", "set both target.arch and target.os or omit target for the host" },
         .{ ".target = { .abi = 99 }", "target.abi has an unknown value 99" },
+        .{ ".output_path = \"../app\"", "output_path '../app' must be a relative file path without '.' or '..' components" },
         .{ ".optimization = 99", "optimization has an unknown value 99" },
         .{ ".compiler_flags = WELD_LIST(\"-Wall\", \"\")", "compiler_flags[1] is empty" },
         .{ ".compiler_flags = WELD_LIST(\"-Wall\", \"-O2\")", "compiler_flags[1] contains '-O2', use optimization instead" },
@@ -909,6 +910,7 @@ const every_field_targets = [_]TextTarget{
         .target = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
         .optimization = .O0,
         .compiler_flags = &.{ "-Wall", "-DNAME=two words" },
+        .output_path = "linux/app",
     },
     .{
         .kind = .library,
@@ -922,6 +924,7 @@ const every_field_targets = [_]TextTarget{
         .target = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
         .optimization = .Os,
         .compiler_flags = &.{ "-include", "my header.h" },
+        .output_path = "linux/geometry",
     },
     .{
         .kind = .library,
@@ -934,6 +937,7 @@ const every_field_targets = [_]TextTarget{
         .target = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
         .optimization = .O3,
         .compiler_flags = &.{ "-Wextra", "-Wall", "-Wextra" },
+        .output_path = "linux/numbers",
     },
 };
 

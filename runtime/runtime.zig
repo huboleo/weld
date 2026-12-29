@@ -31,6 +31,7 @@ const ExecutableOptions = extern struct {
     target: WeldTarget,
     optimization: c_uint,
     compiler_flags: WeldStrings,
+    output_path: ?[*:0]const u8,
 };
 
 /// `weld_library_options`
@@ -44,6 +45,7 @@ const LibraryOptions = extern struct {
     target: WeldTarget,
     optimization: c_uint,
     compiler_flags: WeldStrings,
+    output_path: ?[*:0]const u8,
 };
 
 const Options = union(description.Target.Kind) {
@@ -152,6 +154,11 @@ fn addTarget(b: *Build, options: Options) !*Handle {
                 fail("{s}(\"{s}\"): a name may only contain letters, digits, '_', '-' and '.', and can't start with '.' or '-'", .{ function, name });
             }
 
+            const output_path = std.mem.span(o.output_path orelse "");
+            if (output_path.len != 0 and !description.isValidOutputPath(output_path)) {
+                fail("{s}(\"{s}\"): output_path '{s}' must be a relative file path without '.' or '..' components", .{ function, name, output_path });
+            }
+
             for (b.targets.items) |existing| {
                 const existing_name = existing.name.slice(b.table.bytes.items);
                 if (std.ascii.eqlIgnoreCase(existing_name, name)) {
@@ -203,6 +210,7 @@ fn addTarget(b: *Build, options: Options) !*Handle {
                 .target = target,
                 .optimization = optimization,
                 .compiler_flags = try b.table.addStringList(b.arena, flags),
+                .output_path = try b.table.addString(b.arena, output_path),
             });
 
             try b.libraries.append(b.arena, .empty);
