@@ -18,7 +18,7 @@ const Target = struct {
     name: []const u8,
     output_path: []const u8,
     kind: description.Target.Kind,
-    platform: Platform,
+    platform: description.Platform,
     optimization: ?[]const u8,
     compiler_flags: []const []const u8,
     sources: Sources,
@@ -73,35 +73,6 @@ pub fn resolve(ctx: Context, project: Project, desc: Description) !Resolved {
 
     return .{ .targets = targets };
 }
-
-const Platform = struct {
-    arch: std.Target.Cpu.Arch,
-    os: std.Target.Os.Tag,
-    abi: std.Target.Abi,
-
-    fn init(target: description.TargetTriple) Platform {
-        const arch: std.Target.Cpu.Arch = switch (target.arch) {
-            .unset => return .{ .arch = builtin.cpu.arch, .os = builtin.os.tag, .abi = builtin.abi },
-            inline else => |a| @field(std.Target.Cpu.Arch, @tagName(a)),
-        };
-        const os: std.Target.Os.Tag = switch (target.os) {
-            .unset => unreachable,
-            inline else => |o| @field(std.Target.Os.Tag, @tagName(o)),
-        };
-        return .{
-            .arch = arch,
-            .os = os,
-            .abi = switch (target.abi) {
-                .unset => std.Target.Abi.default(arch, os),
-                inline else => |a| @field(std.Target.Abi, @tagName(a)),
-            },
-        };
-    }
-
-    pub fn triple(p: Platform, arena: std.mem.Allocator) ![]const u8 {
-        return std.fmt.allocPrint(arena, "{s}-{s}-{s}", .{ @tagName(p.arch), @tagName(p.os), @tagName(p.abi) });
-    }
-};
 
 pub const TargetOutputs = struct {
     final_path: []const u8,

@@ -92,6 +92,27 @@ struct LibraryOptions {
     std::string output_path = {};
 };
 
+struct ProfileOptions {
+    std::string name = {};
+    Optimization optimization = {};
+    std::vector<std::string> compiler_flags = {};
+};
+
+class Profile {
+  public:
+    explicit Profile(weld_profile* raw) : raw_(raw) {}
+    weld_profile* raw() const {
+        return raw_;
+    }
+
+    void set_default() const {
+        weld_set_default_profile(raw_);
+    }
+
+  private:
+    weld_profile* raw_;
+};
+
 class Library {
   public:
     explicit Library(weld_library* raw) : raw_(raw) {}
@@ -195,6 +216,24 @@ class Build {
             .output_path = internal::c_name(options.output_path),
         };
         return Library(weld_add_library(raw_, &c));
+    }
+
+    Profile add_profile(const ProfileOptions& options) {
+        internal::CStrings compiler_flags(options.compiler_flags);
+        weld_profile_options c = {
+            .name = internal::c_name(options.name),
+            .optimization = static_cast<weld_optimization>(options.optimization),
+            .compiler_flags = compiler_flags.get(),
+        };
+        return Profile(weld_add_profile(raw_, &c));
+    }
+
+    std::string target_name(Target target, const std::string& name) const {
+        return weld_target_name(raw_, internal::c_target(target), internal::c_name(name));
+    }
+
+    std::string target_path(Target target, const std::string& name) const {
+        return weld_target_path(raw_, internal::c_target(target), internal::c_name(name));
     }
 
   private:

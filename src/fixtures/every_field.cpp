@@ -3,16 +3,17 @@
 #include <weld/build.hpp>
 
 void build(weld::Build& b) {
+    const weld::Target target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu };
     auto tool = b.add_executable({
-        .name = "tool",
+        .name = b.target_name(target, "tool"),
         .sources = {"tool/", "extra/tool_main.c"},
         .includes = {"tool/include/", "shared/"},
         .c_standard = weld::CStandard::c11,
         .cpp_standard = weld::CppStandard::cpp17,
-        .target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu },
+        .target = target,
         .optimization = weld::Optimization::O0,
         .compiler_flags = {"-Wall", "-DNAME=two words"},
-        .output_path = "linux/app",
+        .output_path = b.target_path(target, "app"),
     });
 
     auto shapes = b.add_library({
@@ -22,7 +23,7 @@ void build(weld::Build& b) {
         .public_includes = {"api/", "shapes/include/"},
         .c_standard = weld::CStandard::gnu23,
         .cpp_standard = weld::CppStandard::cpp20,
-        .target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu },
+        .target = target,
         .optimization = weld::Optimization::Os,
         .compiler_flags = {"-include", "my header.h"},
         .output_path = "linux/geometry",
@@ -35,7 +36,7 @@ void build(weld::Build& b) {
         .public_includes = {"math/include/"},
         .c_standard = weld::CStandard::c17,
         .cpp_standard = weld::CppStandard::cpp14,
-        .target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu },
+        .target = target,
         .optimization = weld::Optimization::O3,
         .compiler_flags = {"-Wextra", "-Wall", "-Wextra"},
         .output_path = "linux/numbers",

@@ -140,6 +140,18 @@ fn writeDescription(io: std.Io, path: []const u8, b: *Build) !void {
     }) catch return file_writer.err.?;
 }
 
+fn targetTriple(raw: WeldTarget, function: []const u8, name: []const u8) description.TargetTriple {
+    const target: description.TargetTriple = .{
+        .arch = toEnum(description.Arch, raw.arch, .unset, .{ .function = function, .target = name, .field = "target.arch" }),
+        .os = toEnum(description.Os, raw.os, .unset, .{ .function = function, .target = name, .field = "target.os" }),
+        .abi = toEnum(description.Abi, raw.abi, .unset, .{ .function = function, .target = name, .field = "target.abi" }),
+    };
+    if (!target.isComplete()) {
+        fail("{s}(\"{s}\"): set both target.arch and target.os or omit target for the host", .{ function, name });
+    }
+    return target;
+}
+
 fn addTarget(b: *Build, options: Options) !*Handle {
     switch (options) {
         // Compiled once per kind: o is that kind's options struct, kind is known at compile time.
@@ -184,14 +196,7 @@ fn addTarget(b: *Build, options: Options) !*Handle {
             const c_standard = toEnum(description.CStandard, o.c_standard, .gnu17, .{ .function = function, .target = name, .field = "c_standard" });
             const cpp_standard = toEnum(description.CppStandard, o.cpp_standard, .@"c++23", .{ .function = function, .target = name, .field = "cpp_standard" });
 
-            const target: description.TargetTriple = .{
-                .arch = toEnum(description.Arch, o.target.arch, .unset, .{ .function = function, .target = name, .field = "target.arch" }),
-                .os = toEnum(description.Os, o.target.os, .unset, .{ .function = function, .target = name, .field = "target.os" }),
-                .abi = toEnum(description.Abi, o.target.abi, .unset, .{ .function = function, .target = name, .field = "target.abi" }),
-            };
-            if (!target.isComplete()) {
-                fail("{s}(\"{s}\"): set both target.arch and target.os or omit target for the host", .{ function, name });
-            }
+            const target = targetTriple(o.target, function, name);
             const optimization = toEnum(description.Optimization, o.optimization, .unset, .{ .function = function, .target = name, .field = "optimization" });
             const flags = try stringSlices(b.arena, o.compiler_flags, .{ .function = function, .target = name, .field = "compiler_flags" });
             for (flags, 0..) |flag, i| {
@@ -232,6 +237,30 @@ export fn weld_add_executable(b: *Build, options: ?*const ExecutableOptions) *Ha
 export fn weld_add_library(b: *Build, options: ?*const LibraryOptions) *Handle {
     const o = options orelse fail("weld_add_library: options is NULL", .{});
     return addTarget(b, .{ .library = o.* }) catch @panic("out of memory");
+}
+
+fn targetString(b: *Build, target: WeldTarget, raw_name: ?[*:0]const u8, comptime kind: enum { name, path }) ![*:0]const u8 {
+    const function = "weld_target_" ++ @tagName(kind);
+    const name = std.mem.span(raw_name orelse "");
+    if (name.len == 0) fail("{s}: name is missing", .{function});
+    if (kind == .path) {
+        if (!description.isValidOutputPath(name)) fail("{s}: invalid output path '{s}'", .{ function, name });
+    } else if (!description.isValidName(name)) {
+        fail("{s}: invalid target name '{s}'", .{ function, name });
+    }
+
+    const platform = description.Platform.init(targetTriple(target, function, name));
+    const triple = try platform.triple(b.arena);
+    if (kind == .path) return try std.fmt.allocPrintSentinel(b.arena, "{s}/{s}", .{ triple, name }, 0);
+    return try std.fmt.allocPrintSentinel(b.arena, "{s}-{s}", .{ name, triple }, 0);
+}
+
+export fn weld_target_name(b: *Build, target: WeldTarget, name: ?[*:0]const u8) [*:0]const u8 {
+    return targetString(b, target, name, .name) catch @panic("out of memory");
+}
+
+export fn weld_target_path(b: *Build, target: WeldTarget, name: ?[*:0]const u8) [*:0]const u8 {
+    return targetString(b, target, name, .path) catch @panic("out of memory");
 }
 
 /// Records that `target` links `lib`, by their positions in the build. `kind` is the kind of target

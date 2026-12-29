@@ -902,7 +902,7 @@ test "describe: runs a C++ build script and returns its targets" {
 const every_field_targets = [_]TextTarget{
     .{
         .kind = .executable,
-        .name = "tool",
+        .name = "tool-x86_64-linux-gnu",
         .libraries = &.{1},
         .sources = &.{ "tool/", "extra/tool_main.c" },
         .includes = &.{ "tool/include/", "shared/" },
@@ -912,7 +912,7 @@ const every_field_targets = [_]TextTarget{
         .target = .{ .arch = .x86_64, .os = .linux, .abi = .gnu },
         .optimization = .O0,
         .compiler_flags = &.{ "-Wall", "-DNAME=two words" },
-        .output_path = "linux/app",
+        .output_path = "x86_64-linux-gnu/app",
     },
     .{
         .kind = .library,

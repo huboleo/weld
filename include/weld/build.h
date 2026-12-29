@@ -121,9 +121,17 @@ typedef struct {
     const char* output_path;
 } weld_library_options;
 
+typedef struct {
+    const char* name;
+    weld_optimization optimization;
+    weld_strings compiler_flags;
+} weld_profile_options;
+
 typedef struct weld_executable weld_executable;
 
 typedef struct weld_library weld_library;
+
+typedef struct weld_profile weld_profile;
 
 typedef struct weld_build weld_build;
 
@@ -131,8 +139,17 @@ weld_executable* weld_add_executable(weld_build* b, const weld_executable_option
 
 weld_library* weld_add_library(weld_build* b, const weld_library_options* options);
 
-// target links lib, and gets lib's public_includes. Linking the same library twice does nothing. A
-// link that would make a cycle (a library ending up linking itself) stops the script.
+weld_profile* weld_add_profile(weld_build* b, const weld_profile_options* options);
+
+void weld_set_default_profile(weld_profile* profile);
+
+const char* weld_target_name(weld_build* b, weld_target target, const char* name);
+
+const char* weld_target_path(weld_build* b, weld_target target, const char* name);
+
+// target links lib, and gets lib's public_includes. Linking the same library twice does
+// nothing. A link that would make a cycle (a library ending up linking itself) stops the
+// script.
 void weld_executable_link(weld_executable* target, weld_library* lib);
 
 void weld_library_link(weld_library* target, weld_library* lib);

@@ -6,6 +6,8 @@ const serialize = @import("serialize");
 const String = serialize.StringTable.String;
 const List = serialize.StringTable.List;
 
+pub const Platform = @import("Platform.zig");
+
 pub const Description = struct {
     /// The file's first 4 bytes, "wdsc" (weld description).
     pub const magic: u32 = @bitCast(@as([4]u8, "wdsc".*));
@@ -239,6 +241,10 @@ pub fn toText(arena: std.mem.Allocator, desc: Description) ![]const TextTarget {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+
+test {
+    _ = Platform;
+}
 
 test "isValidName: letters, digits, _, - and ." {
     try testing.expect(isValidName("app"));

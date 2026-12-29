@@ -5,16 +5,17 @@
 #include <weld/build.h>
 
 void build(weld_build* b) {
+    const weld_target target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU };
     weld_executable_options tool_options = {
-        .name = "tool",
+        .name = weld_target_name(b, target, "tool"),
         .sources = WELD_LIST("tool/", "extra/tool_main.c"),
         .includes = WELD_LIST("tool/include/", "shared/"),
         .c_standard = WELD_C_11,
         .cpp_standard = WELD_CPP_17,
-        .target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU },
+        .target = target,
         .optimization = WELD_OPTIMIZATION_O0,
         .compiler_flags = WELD_LIST("-Wall", "-DNAME=two words"),
-        .output_path = "linux/app",
+        .output_path = weld_target_path(b, target, "app"),
     };
     weld_executable* tool = weld_add_executable(b, &tool_options);
 
@@ -25,7 +26,7 @@ void build(weld_build* b) {
         .public_includes = WELD_LIST("api/", "shapes/include/"),
         .c_standard = WELD_C_GNU23,
         .cpp_standard = WELD_CPP_20,
-        .target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU },
+        .target = target,
         .optimization = WELD_OPTIMIZATION_Os,
         .compiler_flags = WELD_LIST("-include", "my header.h"),
         .output_path = "linux/geometry",
@@ -39,7 +40,7 @@ void build(weld_build* b) {
         .public_includes = WELD_LIST("math/include/"),
         .c_standard = WELD_C_17,
         .cpp_standard = WELD_CPP_14,
-        .target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU },
+        .target = target,
         .optimization = WELD_OPTIMIZATION_O3,
         .compiler_flags = WELD_LIST("-Wextra", "-Wall", "-Wextra"),
         .output_path = "linux/numbers",
