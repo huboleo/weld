@@ -599,6 +599,51 @@ fn expectScriptError(script: []const u8, message: []const u8) !void {
     try testing.expectEqualStrings(message, result.stderr);
 }
 
+test "runtime: profile names are unique ignoring case" {
+    try expectScriptError(
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_profile_options o = { .name = "debug" };
+        \\    weld_add_profile(b, &o);
+        \\    o.name = "DEBUG";
+        \\    weld_add_profile(b, &o);
+        \\}
+    , "weld_add_profile(\"DEBUG\"): a profile named \"debug\" already exists\n");
+}
+
+test "runtime: two different default profiles are rejected" {
+    try expectScriptError(
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_profile_options o = { .name = "debug" };
+        \\    weld_set_default_profile(weld_add_profile(b, &o));
+        \\    o.name = "release";
+        \\    weld_set_default_profile(weld_add_profile(b, &o));
+        \\}
+    , "weld_set_default_profile: \"debug\" is already the default profile\n");
+}
+
+test "runtime: a target cannot be the default profile" {
+    try expectScriptError(
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_library_options o = { .name = "lib", .sources = WELD_LIST("lib.c") };
+        \\    weld_set_default_profile((weld_profile*)weld_add_library(b, &o));
+        \\}
+    , "weld_set_default_profile: expected a profile, got a target\n");
+}
+
+test "runtime: a profile cannot be linked as a library" {
+    try expectScriptError(
+        \\#include <weld/build.h>
+        \\void build(weld_build* b) {
+        \\    weld_library_options lib = { .name = "lib", .sources = WELD_LIST("lib.c") };
+        \\    weld_profile_options o = { .name = "debug" };
+        \\    weld_library_link(weld_add_library(b, &lib), (weld_library*)weld_add_profile(b, &o));
+        \\}
+    , "weld_library_link: expected a target, got a profile\n");
+}
+
 test "runtime: a target without a name is reported" {
     try expectScriptError(
         \\#include <weld/build.h>
@@ -773,8 +818,8 @@ test "readDescription: a different version is reported" {
     defer t.deinit();
     const ctx = t.context();
     try t.tmp.dir.createDirPath(testing.io, "weld-out");
-    // A valid header with version 0 and four empty slices.
-    const header = [_]u32{ Description.magic, 0, 0, 0, 0, 0 };
+    // A valid header with version 0, four empty slices and no default profile.
+    const header = [_]u32{ Description.magic, 0, 0, 0, 0, 0, 0 };
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = test_description_path, .data = std.mem.asBytes(&header) });
 
     try testing.expectError(error.AlreadyReported, readDescription(ctx, Project.forTests(t.tmp.dir, .c)));
@@ -821,6 +866,9 @@ test "describe: runs the build script and returns its targets" {
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "build.c", .data = @embedFile("templates/build_exe.c") });
 
     const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(t.tmp.dir, .c));
+
+    try testing.expectEqual(0, desc.profiles.len);
+    try testing.expect(desc.default_profile == null);
 
     // The template is used as it is; `weld init` replaces WELD_NAME with the project's name.
     try testing.expectEqualDeep(@as([]const TextTarget, &.{
@@ -952,6 +1000,18 @@ fn expectEveryField(language: Language, script: []const u8) !void {
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = Project.script_names.get(language), .data = script });
 
     const desc = try describe(ctx, Home.for_tests, Zig.real_for_tests, Project.forTests(t.tmp.dir, language));
+
+    try testing.expectEqual(2, desc.profiles.len);
+    try testing.expectEqual(@as(?u32, 0), desc.default_profile);
+    const debug = desc.profiles[0];
+    try testing.expectEqualStrings("debug", debug.name.slice(desc.string_bytes));
+    try testing.expectEqual(.O0, debug.optimization);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "-Wall", "-DDEBUG", "-Wall" }), try desc.strings(ctx.arena, debug.compiler_flags));
+
+    const checks = desc.profiles[1];
+    try testing.expectEqualStrings("checks", checks.name.slice(desc.string_bytes));
+    try testing.expectEqual(.unset, checks.optimization);
+    try testing.expectEqual(0, (try desc.strings(ctx.arena, checks.compiler_flags)).len);
 
     try testing.expectEqualDeep(@as([]const TextTarget, &every_field_targets), try description.toText(ctx.arena, desc));
 }

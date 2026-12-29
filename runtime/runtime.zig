@@ -48,6 +48,12 @@ const LibraryOptions = extern struct {
     output_path: ?[*:0]const u8,
 };
 
+const ProfileOptions = extern struct {
+    name: ?[*:0]const u8,
+    optimization: c_uint,
+    compiler_flags: WeldStrings,
+};
+
 const Options = union(description.Target.Kind) {
     executable: ExecutableOptions,
     library: LibraryOptions,
@@ -58,14 +64,21 @@ const Build = struct {
     table: StringTable = .{},
     targets: std.ArrayList(description.Target) = .empty,
     libraries: std.ArrayList(std.ArrayList(u32)) = .empty,
+    profiles: std.ArrayList(description.Profile) = .empty,
+    default_profile: ?u32 = null,
 };
 
-/// What a script's `weld_executable*` and `weld_library*` point to: a target, by its position in
-/// its build. The script gets a handle instead of the target itself, because `targets` moves its
-/// items when it grows, while a handle never moves.
+/// A script keeps a stable handle even when the target or profile array grows.
 const Handle = struct {
     build: *Build,
-    index: u32,
+    index: union(enum) { target: u32, profile: u32 },
+
+    fn targetIndex(self: Handle, function: []const u8) u32 {
+        return switch (self.index) {
+            .target => |i| i,
+            .profile => fail("{s}: expected a target, got a profile", .{function}),
+        };
+    }
 };
 
 extern fn build(b: *Build) void;
@@ -137,6 +150,8 @@ fn writeDescription(io: std.Io, path: []const u8, b: *Build) !void {
         .string_bytes = b.table.bytes.items,
         .lists = b.table.lists.items,
         .targets = b.targets.items,
+        .profiles = b.profiles.items,
+        .default_profile = b.default_profile,
     }) catch return file_writer.err.?;
 }
 
@@ -152,20 +167,35 @@ fn targetTriple(raw: WeldTarget, function: []const u8, name: []const u8) descrip
     return target;
 }
 
+fn checkedName(raw_name: ?[*:0]const u8, function: []const u8) []const u8 {
+    const name = std.mem.span(raw_name orelse "");
+    if (name.len == 0) {
+        fail("{s}: name is missing", .{function});
+    }
+    if (!description.isValidName(name)) {
+        fail("{s}(\"{s}\"): a name may only contain letters, digits, '_', '-' and '.', and can't start with '.' or '-'", .{ function, name });
+    }
+    return name;
+}
+
+fn compilerFlags(arena: std.mem.Allocator, list: WeldStrings, function: []const u8, name: []const u8) ![]const []const u8 {
+    const flags = try stringSlices(arena, list, .{ .function = function, .target = name, .field = "compiler_flags" });
+    for (flags, 0..) |flag, i| {
+        if (flag.len == 0) fail("{s}(\"{s}\"): compiler_flags[{d}] is empty", .{ function, name, i });
+        if (flagConflict(flag)) |reason| {
+            fail("{s}(\"{s}\"): compiler_flags[{d}] contains '{s}', {s}", .{ function, name, i, flag, reason });
+        }
+    }
+    return flags;
+}
+
 fn addTarget(b: *Build, options: Options) !*Handle {
     switch (options) {
         // Compiled once per kind: o is that kind's options struct, kind is known at compile time.
         inline else => |o, kind| {
             const function = "weld_add_" ++ @tagName(kind);
 
-            const name = std.mem.span(o.name orelse "");
-            if (name.len == 0) {
-                fail("{s}: name is missing", .{function});
-            }
-            if (!description.isValidName(name)) {
-                fail("{s}(\"{s}\"): a name may only contain letters, digits, '_', '-' and '.', and can't start with '.' or '-'", .{ function, name });
-            }
-
+            const name = checkedName(o.name, function);
             const output_path = std.mem.span(o.output_path orelse "");
             if (std.mem.findScalar(u8, output_path, '\\') != null) {
                 fail("{s}(\"{s}\"): use '/' as the path separator in output_path", .{ function, name });
@@ -198,13 +228,7 @@ fn addTarget(b: *Build, options: Options) !*Handle {
 
             const target = targetTriple(o.target, function, name);
             const optimization = toEnum(description.Optimization, o.optimization, .unset, .{ .function = function, .target = name, .field = "optimization" });
-            const flags = try stringSlices(b.arena, o.compiler_flags, .{ .function = function, .target = name, .field = "compiler_flags" });
-            for (flags, 0..) |flag, i| {
-                if (flag.len == 0) fail("{s}(\"{s}\"): compiler_flags[{d}] is empty", .{ function, name, i });
-                if (flagConflict(flag)) |reason| {
-                    fail("{s}(\"{s}\"): compiler_flags[{d}] contains '{s}', {s}", .{ function, name, i, flag, reason });
-                }
-            }
+            const flags = try compilerFlags(b.arena, o.compiler_flags, function, name);
 
             try b.targets.append(b.arena, .{
                 .kind = kind,
@@ -223,7 +247,7 @@ fn addTarget(b: *Build, options: Options) !*Handle {
 
             try b.libraries.append(b.arena, .empty);
             const handle = try b.arena.create(Handle);
-            handle.* = .{ .build = b, .index = @intCast(b.targets.items.len - 1) };
+            handle.* = .{ .build = b, .index = .{ .target = @intCast(b.targets.items.len - 1) } };
             return handle;
         },
     }
@@ -263,6 +287,49 @@ export fn weld_target_path(b: *Build, target: WeldTarget, name: ?[*:0]const u8) 
     return targetString(b, target, name, .path) catch @panic("out of memory");
 }
 
+fn addProfile(b: *Build, o: ProfileOptions) !*Handle {
+    const function = "weld_add_profile";
+    const name = checkedName(o.name, function);
+    for (b.profiles.items) |existing| {
+        const existing_name = existing.name.slice(b.table.bytes.items);
+        if (std.ascii.eqlIgnoreCase(existing_name, name)) {
+            fail("{s}(\"{s}\"): a profile named \"{s}\" already exists", .{ function, name, existing_name });
+        }
+    }
+
+    const optimization = toEnum(description.Optimization, o.optimization, .unset, .{ .function = function, .target = name, .field = "optimization" });
+    const flags = try compilerFlags(b.arena, o.compiler_flags, function, name);
+    try b.profiles.append(b.arena, .{
+        .name = try b.table.addString(b.arena, name),
+        .optimization = optimization,
+        .compiler_flags = try b.table.addStringList(b.arena, flags),
+    });
+
+    const handle = try b.arena.create(Handle);
+    handle.* = .{ .build = b, .index = .{ .profile = @intCast(b.profiles.items.len - 1) } };
+    return handle;
+}
+
+export fn weld_add_profile(b: *Build, options: ?*const ProfileOptions) *Handle {
+    const o = options orelse fail("weld_add_profile: options is NULL", .{});
+    return addProfile(b, o.*) catch @panic("out of memory");
+}
+
+export fn weld_set_default_profile(profile: ?*Handle) void {
+    const handle = profile orelse fail("weld_set_default_profile: profile is NULL", .{});
+    const index = switch (handle.index) {
+        .profile => |i| i,
+        .target => fail("weld_set_default_profile: expected a profile, got a target", .{}),
+    };
+    const b = handle.build;
+    if (b.default_profile) |previous| {
+        if (previous == index) return;
+        const name = b.profiles.items[previous].name.slice(b.table.bytes.items);
+        fail("weld_set_default_profile: \"{s}\" is already the default profile", .{name});
+    }
+    b.default_profile = index;
+}
+
 /// Records that `target` links `lib`, by their positions in the build. `kind` is the kind of target
 /// the calling function takes.
 fn link(comptime kind: description.Target.Kind, maybe_target: ?*Handle, maybe_lib: ?*Handle) !void {
@@ -271,37 +338,39 @@ fn link(comptime kind: description.Target.Kind, maybe_target: ?*Handle, maybe_li
     const lib = maybe_lib orelse fail("{s}: lib is NULL", .{function});
 
     const b = target.build;
-    const target_name = b.targets.items[target.index].name.slice(b.table.bytes.items);
-    const lib_name = b.targets.items[lib.index].name.slice(b.table.bytes.items);
+    const target_index = target.targetIndex(function);
+    const lib_index = lib.targetIndex(function);
+    const target_name = b.targets.items[target_index].name.slice(b.table.bytes.items);
+    const lib_name = b.targets.items[lib_index].name.slice(b.table.bytes.items);
 
     // In C, passing the wrong kind of handle is only a warning, so both kinds are checked here.
-    if (b.targets.items[target.index].kind != kind) {
+    if (b.targets.items[target_index].kind != kind) {
         const expected = switch (kind) {
             .executable => "an executable",
             .library => "a library",
         };
         fail("{s}(\"{s}\"): \"{s}\" is not {s}", .{ function, target_name, target_name, expected });
     }
-    if (b.targets.items[lib.index].kind != .library) {
+    if (b.targets.items[lib_index].kind != .library) {
         fail("{s}(\"{s}\"): \"{s}\" is not a library, only libraries can be linked", .{ function, target_name, lib_name });
     }
 
-    if (target.index == lib.index) {
+    if (target_index == lib_index) {
         fail("{s}(\"{s}\"): a library can't link itself", .{ function, target_name });
     }
 
-    const libraries = &b.libraries.items[target.index];
-    if (std.mem.findScalar(u32, libraries.items, lib.index) != null) return;
+    const libraries = &b.libraries.items[target_index];
+    if (std.mem.findScalar(u32, libraries.items, lib_index) != null) return;
 
     // Nothing can link an executable, so it can't be part of a cycle.
     if (kind == .library) {
         var visited: std.bit_set.Dynamic = try .initEmpty(b.arena, b.targets.items.len);
         defer visited.deinit(b.arena);
-        if (reaches(b, lib.index, target.index, &visited)) {
+        if (reaches(b, lib_index, target_index, &visited)) {
             fail("{s}(\"{s}\"): \"{s}\" already links \"{s}\", directly or through other libraries, so this link would make a cycle", .{ function, target_name, lib_name, target_name });
         }
     }
-    try libraries.append(b.arena, lib.index);
+    try libraries.append(b.arena, lib_index);
 }
 
 /// Whether `to` can be reached from `from` by following links. `visited` marks the targets
@@ -445,6 +514,7 @@ test "mirrored types have the same layout as in build.h" {
     try expectSameLayout(WeldTarget, c.weld_target);
     try expectSameLayout(ExecutableOptions, c.weld_executable_options);
     try expectSameLayout(LibraryOptions, c.weld_library_options);
+    try expectSameLayout(ProfileOptions, c.weld_profile_options);
 }
 
 test "standards have the same numbers as in build.h" {

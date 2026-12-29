@@ -17,6 +17,8 @@ pub const Description = struct {
     string_bytes: []const u8,
     lists: []const u32,
     targets: []const Target,
+    profiles: []const Profile = &.{},
+    default_profile: ?u32 = null,
 
     pub fn strings(desc: Description, arena: std.mem.Allocator, list: List) ![]const []const u8 {
         const positions = list.slice(desc.lists);
@@ -38,19 +40,22 @@ pub const Description = struct {
     /// Checks the values of a description read from disk: `serialize.read` only checked the sizes.
     /// After this, the rest of weld can use every position and value without checking it.
     pub fn check(desc: Description) error{InvalidDescription}!void {
-        // Every string ends with a 0, so the last byte must be one. Without targets there's no text.
+        // Every string ends with a 0, so the last byte must be one.
         if (desc.string_bytes.len > 0 and desc.string_bytes[desc.string_bytes.len - 1] != 0) {
             return error.InvalidDescription;
         }
 
-        for (desc.targets, 0..) |target, i| {
-            if (@backingInt(target.name) >= desc.string_bytes.len) return error.InvalidDescription;
-            const name = target.name.slice(desc.string_bytes);
-            if (name.len == 0 or !isValidName(name)) return error.InvalidDescription;
-            for (desc.targets[0..i]) |previous| {
-                if (std.ascii.eqlIgnoreCase(previous.name.slice(desc.string_bytes), name)) return error.InvalidDescription;
-            }
+        if (desc.default_profile) |index| {
+            if (index >= desc.profiles.len) return error.InvalidDescription;
+        }
+        for (desc.profiles, 0..) |profile, i| {
+            try desc.checkName(profile.name, desc.profiles[0..i]);
+            try desc.checkFlags(profile.compiler_flags);
+            if (std.enums.fromInt(Optimization, @backingInt(profile.optimization)) == null) return error.InvalidDescription;
+        }
 
+        for (desc.targets, 0..) |target, i| {
+            try desc.checkName(target.name, desc.targets[0..i]);
             if (@backingInt(target.output_path) >= desc.string_bytes.len) return error.InvalidDescription;
             const output_path = target.output_path.slice(desc.string_bytes);
             if (output_path.len != 0 and !isValidOutputPath(output_path)) return error.InvalidDescription;
@@ -63,10 +68,7 @@ pub const Description = struct {
                 }
             }
             try desc.checkList(target.libraries, desc.targets.len);
-            try desc.checkList(target.compiler_flags, desc.string_bytes.len);
-            for (target.compiler_flags.slice(desc.lists)) |pos| {
-                if (desc.string_bytes[pos] == 0) return error.InvalidDescription;
-            }
+            try desc.checkFlags(target.compiler_flags);
 
             // Only the values an enum lists: a `switch` on any other is undefined behavior.
             if (std.enums.fromInt(Target.Kind, @backingInt(target.kind)) == null) return error.InvalidDescription;
@@ -77,6 +79,22 @@ pub const Description = struct {
             if (std.enums.fromInt(Abi, @backingInt(target.target.abi)) == null) return error.InvalidDescription;
             if (std.enums.fromInt(Optimization, @backingInt(target.optimization)) == null) return error.InvalidDescription;
             if (!target.target.isComplete()) return error.InvalidDescription;
+        }
+    }
+
+    fn checkName(desc: Description, key: String, earlier: anytype) error{InvalidDescription}!void {
+        if (@backingInt(key) >= desc.string_bytes.len) return error.InvalidDescription;
+        const name = key.slice(desc.string_bytes);
+        if (name.len == 0 or !isValidName(name)) return error.InvalidDescription;
+        for (earlier) |previous| {
+            if (std.ascii.eqlIgnoreCase(previous.name.slice(desc.string_bytes), name)) return error.InvalidDescription;
+        }
+    }
+
+    fn checkFlags(desc: Description, flags: List) error{InvalidDescription}!void {
+        try desc.checkList(flags, desc.string_bytes.len);
+        for (flags.slice(desc.lists)) |pos| {
+            if (desc.string_bytes[pos] == 0) return error.InvalidDescription;
         }
     }
 
@@ -124,6 +142,12 @@ pub const TargetTriple = extern struct {
         if (triple.arch == .unset) return triple.os == .unset and triple.abi == .unset;
         return triple.os != .unset;
     }
+};
+
+pub const Profile = extern struct {
+    name: String,
+    optimization: Optimization,
+    compiler_flags: List,
 };
 
 // The names are the values of the compiler's -std flag. The numbers are the ones in build.h, where
@@ -430,5 +454,33 @@ test "check: target names are unique across kinds and output paths, ignoring cas
         .{ .name = "app" },
         .{ .name = "APP", .kind = .library, .output_path = "other" },
     });
+    try testing.expectError(error.InvalidDescription, desc.check());
+}
+
+test "check: profile names, settings and the default index" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var table: serialize.StringTable = .{};
+    const debug: Profile = .{
+        .name = try table.addString(alloc, "debug"),
+        .optimization = .O0,
+        .compiler_flags = try table.addStringList(alloc, &.{"-Wall"}),
+    };
+    var profiles = [_]Profile{ debug, debug };
+    profiles[1].name = try table.addString(alloc, "DEBUG");
+    const bad_flags = try table.addStringList(alloc, &.{""});
+    var desc: Description = .{ .string_bytes = table.bytes.items, .lists = table.lists.items, .targets = &.{} };
+    desc.default_profile = 0;
+    try testing.expectError(error.InvalidDescription, desc.check());
+    desc.profiles = &profiles;
+    try testing.expectError(error.InvalidDescription, desc.check());
+    desc.profiles = profiles[0..1];
+    try desc.check();
+    profiles[0].compiler_flags = bad_flags;
+    try testing.expectError(error.InvalidDescription, desc.check());
+    profiles[0] = debug;
+    const raw: *u32 = @ptrCast(&profiles[0].optimization);
+    raw.* = 99;
     try testing.expectError(error.InvalidDescription, desc.check());
 }

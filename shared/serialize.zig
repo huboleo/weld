@@ -1,11 +1,12 @@
-//! Writes and reads a struct of slices as one binary file: a header with a magic number, the
-//! format version and each slice's length, then each slice's bytes. Native byte order: the files
-//! never leave the machine that wrote them.
+//! The header holds the magic, version and one u32 per field, in declaration order.
+//! A slice stores its length there, a u32 its value and a ?u32 its presence (0 or 1).
+//! The payload holds slice items and present optional values in the same order.
+//! Native byte order is fine because the files stay on this machine.
 
 const std = @import("std");
 pub const StringTable = @import("StringTable.zig");
 
-/// Writes `value`. `T` must be a struct whose fields are all slices, with `pub const magic: u32`
+/// Writes `value`. `T` must be a struct with `pub const magic: u32`
 /// and `pub const version: u32`, so each format names itself.
 pub fn write(comptime T: type, writer: *std.Io.Writer, value: T) std.Io.Writer.Error!void {
     comptime checkType(T);
@@ -18,9 +19,21 @@ pub fn write(comptime T: type, writer: *std.Io.Writer, value: T) std.Io.Writer.E
     var data: [1 + names.len][]const u8 = undefined;
     data[0] = std.mem.asBytes(&header);
     inline for (names, 0..) |name, i| {
-        const slice = @field(value, name);
-        header[2 + i] = @intCast(slice.len);
-        data[1 + i] = std.mem.sliceAsBytes(slice);
+        const field = &@field(value, name);
+        switch (@TypeOf(field.*)) {
+            u32 => {
+                header[2 + i] = field.*;
+                data[1 + i] = "";
+            },
+            ?u32 => {
+                header[2 + i] = @intFromBool(field.* != null);
+                data[1 + i] = if (field.*) |*n| std.mem.asBytes(n) else "";
+            },
+            else => {
+                header[2 + i] = @intCast(field.len);
+                data[1 + i] = std.mem.sliceAsBytes(field.*);
+            },
+        }
     }
     try writer.writeVecAll(&data);
 }
@@ -42,6 +55,12 @@ pub fn read(comptime T: type, arena: std.mem.Allocator, reader: *std.Io.Reader, 
     // In u64: a length near 4 billion times a 16-byte item doesn't fit in u32.
     var expected: u64 = @sizeOf(@TypeOf(header));
     inline for (types, 0..) |Field, i| {
+        if (Field == u32) continue;
+        if (Field == ?u32) {
+            if (header[2 + i] > 1) return error.WrongSize;
+            expected += header[2 + i] * @sizeOf(u32);
+            continue;
+        }
         expected += @as(u64, header[2 + i]) * @sizeOf(@typeInfo(Field).pointer.child);
     }
 
@@ -52,9 +71,22 @@ pub fn read(comptime T: type, arena: std.mem.Allocator, reader: *std.Io.Reader, 
     var data: [names.len][]u8 = undefined;
 
     inline for (names, types, 0..) |name, Field, i| {
-        const items = try arena.alloc(@typeInfo(Field).pointer.child, header[2 + i]);
-        @field(value, name) = items;
-        data[i] = std.mem.sliceAsBytes(items);
+        const field = &@field(value, name);
+        switch (Field) {
+            u32 => {
+                field.* = header[2 + i];
+                data[i] = &.{};
+            },
+            ?u32 => {
+                field.* = if (header[2 + i] == 1) 0 else null;
+                data[i] = if (field.*) |*n| std.mem.asBytes(n) else &.{};
+            },
+            else => {
+                const items = try arena.alloc(@typeInfo(Field).pointer.child, header[2 + i]);
+                field.* = items;
+                data[i] = std.mem.sliceAsBytes(items);
+            },
+        }
     }
 
     try reader.readVecAll(&data);
@@ -62,18 +94,16 @@ pub fn read(comptime T: type, arena: std.mem.Allocator, reader: *std.Io.Reader, 
 }
 
 /// Runs while compiling and stops the compile if `T` can't be saved as raw bytes and loaded back.
-/// `T` must name its format with `magic` and `version` declarations, and every field must be a
-/// slice: its length goes into the header and its items into the file. Each slice's item type is
-/// checked by `checkElement`. Example: `struct { names: []const u8, targets: []const Target }`.
 fn checkType(comptime T: type) void {
     if (!@hasDecl(T, "magic") or !@hasDecl(T, "version")) {
         @compileError(@typeName(T) ++ " needs `pub const magic: u32` and `pub const version: u32`");
     }
 
     for (std.meta.fieldNames(T), std.meta.fieldTypes(T)) |name, Field| {
+        if (Field == u32 or Field == ?u32) continue;
         const info = @typeInfo(Field);
         if (info != .pointer or info.pointer.size != .slice) {
-            @compileError(@typeName(T) ++ "." ++ name ++ " must be a slice");
+            @compileError(@typeName(T) ++ "." ++ name ++ " must be a slice, u32 or ?u32");
         }
         checkElement(info.pointer.child, @typeName(T) ++ "." ++ name);
     }
@@ -208,4 +238,32 @@ test "read: a cut-off file is refused" {
     try testing.expectError(error.WrongSize, testRead(testing.failing_allocator, bytes[0 .. bytes.len - 1]));
     // Not even a whole header.
     try testing.expectError(error.EndOfStream, testRead(testing.failing_allocator, bytes[0..10]));
+}
+
+test "scalar values live in the header and optional values follow the presence word" {
+    const Record = struct {
+        pub const magic: u32 = Example.magic;
+        pub const version: u32 = 1;
+        id: u32,
+        index: ?u32,
+        bytes: []const u8,
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]?u32{ null, 0, std.math.maxInt(u32) }) |index| {
+        const value: Record = .{ .id = 42, .index = index, .bytes = "ab" };
+        var buffer: [26]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try write(Record, &writer, value);
+        const header = [_]u32{ Record.magic, 1, 42, @intFromBool(index != null), 2 };
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&header), buffer[0..20]);
+        try testing.expectEqual(@as(usize, if (index != null) 26 else 22), writer.buffered().len);
+        var reader: std.Io.Reader = .fixed(writer.buffered());
+        try testing.expectEqualDeep(value, try read(Record, arena.allocator(), &reader, writer.buffered().len));
+    }
+
+    // Even if the file has enough bytes, an optional can't contain two items.
+    const invalid = [_]u32{ Record.magic, 1, 42, 2, 0, 7, 8 };
+    var reader: std.Io.Reader = .fixed(std.mem.asBytes(&invalid));
+    try testing.expectError(error.WrongSize, read(Record, testing.failing_allocator, &reader, @sizeOf(@TypeOf(invalid))));
 }

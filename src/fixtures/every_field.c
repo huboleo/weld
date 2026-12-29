@@ -5,6 +5,17 @@
 #include <weld/build.h>
 
 void build(weld_build* b) {
+    weld_profile_options debug_options = {
+        .name = "debug",
+        .optimization = WELD_OPTIMIZATION_O0,
+        .compiler_flags = WELD_LIST("-Wall", "-DDEBUG", "-Wall"),
+    };
+    weld_profile* debug = weld_add_profile(b, &debug_options);
+    weld_profile_options checks = { .name = "checks" };
+    weld_add_profile(b, &checks);
+    weld_set_default_profile(debug);
+    weld_set_default_profile(debug);
+
     const weld_target target = { .arch = WELD_ARCH_X86_64, .os = WELD_OS_LINUX, .abi = WELD_ABI_GNU };
     weld_executable_options tool_options = {
         .name = weld_target_name(b, target, "tool"),

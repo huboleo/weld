@@ -3,6 +3,14 @@
 #include <weld/build.hpp>
 
 void build(weld::Build& b) {
+    auto debug = b.add_profile({
+        .name = "debug",
+        .optimization = weld::Optimization::O0,
+        .compiler_flags = {"-Wall", "-DDEBUG", "-Wall"},
+    });
+    b.add_profile({.name = "checks"});
+    debug.set_default();
+
     const weld::Target target = { .arch = weld::Arch::x86_64, .os = weld::Os::linux, .abi = weld::Abi::gnu };
     auto tool = b.add_executable({
         .name = b.target_name(target, "tool"),
