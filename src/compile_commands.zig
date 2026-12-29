@@ -123,7 +123,7 @@ const TextTarget = description.TextTarget;
 
 fn resolveAndWrite(ctx: Context, project: Project, targets: []const TextTarget, flags: ZigFlags) !void {
     const desc = try description.fromText(ctx.arena, targets);
-    const resolved = try resolve.resolve(ctx, project, desc);
+    const resolved = try resolve.resolve(ctx, project, desc, null);
     try write(ctx, Home.for_tests, project, resolved, flags);
 }
 

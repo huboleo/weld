@@ -158,7 +158,7 @@ fn create(ctx: Context, home: Home, zig: Zig, config: Config, new_project: NewPr
         const project = try Project.find(ctx);
         defer project.close(ctx.io);
         const desc = try build_script.describe(ctx, home, zig, project);
-        const resolved = try resolve.resolve(ctx, project, desc);
+        const resolved = try resolve.resolve(ctx, project, desc, null);
         try compile_commands.write(ctx, home, project, resolved, try zig_flags.get(ctx, home, zig));
         try ctx.out.print("weld-out/compile_commands.json is up to date\n", .{});
     }
