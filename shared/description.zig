@@ -53,9 +53,13 @@ pub const Description = struct {
             const output_path = target.output_path.slice(desc.string_bytes);
             if (output_path.len != 0 and !isValidOutputPath(output_path)) return error.InvalidDescription;
 
-            try desc.checkList(target.sources, desc.string_bytes.len);
-            try desc.checkList(target.includes, desc.string_bytes.len);
-            try desc.checkList(target.public_includes, desc.string_bytes.len);
+            for ([_]List{ target.sources, target.includes, target.public_includes }) |paths| {
+                try desc.checkList(paths, desc.string_bytes.len);
+                for (paths.slice(desc.lists)) |pos| {
+                    const path: String = @fromBackingInt(pos);
+                    if (std.mem.findScalar(u8, path.slice(desc.string_bytes), '\\') != null) return error.InvalidDescription;
+                }
+            }
             try desc.checkList(target.libraries, desc.targets.len);
             try desc.checkList(target.compiler_flags, desc.string_bytes.len);
             for (target.compiler_flags.slice(desc.lists)) |pos| {
@@ -161,8 +165,8 @@ pub fn isValidName(name: []const u8) bool {
 
 /// Reject drive prefixes and traversal on every host, including in cached descriptions.
 pub fn isValidOutputPath(path: []const u8) bool {
-    if (std.mem.findScalar(u8, path, ':') != null) return false;
-    var parts = std.mem.splitAny(u8, path, "/\\");
+    if (std.mem.findAny(u8, path, ":\\") != null) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
     }
@@ -388,6 +392,10 @@ test "check: invalid target name, output path, platform or compiler argument" {
     for ([_]TextTarget{
         .{ .name = "" },
         .{ .name = "../app" },
+        .{ .sources = &.{"!src\\old"} },
+        .{ .includes = &.{"src\\include"} },
+        .{ .public_includes = &.{"lib\\include"} },
+        .{ .output_path = "tools\\app" },
         .{ .output_path = "/app" },
         .{ .output_path = "C:\\app" },
         .{ .output_path = "linux/../app" },

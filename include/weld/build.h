@@ -76,6 +76,8 @@ typedef enum {
     WELD_OPTIMIZATION_Oz,
 } weld_optimization;
 
+// Use '/' as the path separator in sources, includes, public_includes and output_path,
+// even on Windows.
 typedef struct {
     // Required, and unique among all targets, whatever the case ("app" and "App" clash). Only
     // letters, digits, '_', '-' and '.', and no '.' or '-' at the start.

@@ -645,6 +645,8 @@ test "runtime: invalid target options are reported at declaration" {
     const cases = .{
         .{ ".target = { .os = WELD_OS_LINUX }", "set both target.arch and target.os or omit target for the host" },
         .{ ".target = { .abi = 99 }", "target.abi has an unknown value 99" },
+        .{ ".output_path = \"tools\\\\app\"", "use '/' as the path separator in output_path" },
+        .{ ".includes = WELD_LIST(\"inc\", \"inc\\\\net\")", "use '/' as the path separator in includes[1]" },
         .{ ".output_path = \"../app\"", "output_path '../app' must be a relative file path without '.' or '..' components" },
         .{ ".optimization = 99", "optimization has an unknown value 99" },
         .{ ".compiler_flags = WELD_LIST(\"-Wall\", \"\")", "compiler_flags[1] is empty" },

@@ -27,9 +27,7 @@ const Target = struct {
     libraries: []const u32,
 
     fn finalPath(target: Target, arena: std.mem.Allocator, out_dir: []const u8) ![]const u8 {
-        const path = try arena.dupe(u8, target.output_path);
-        std.mem.replaceScalar(u8, path, '/', std.fs.path.sep);
-        std.mem.replaceScalar(u8, path, '\\', std.fs.path.sep);
+        const path = target.output_path;
         const name = std.fs.path.basename(path);
         const p = target.platform;
         const filename = switch (target.kind) {
@@ -41,7 +39,9 @@ const Target = struct {
             }),
         };
         const dir = if (target.kind == .library) "lib" else "bin";
-        return std.fs.path.join(arena, &.{ out_dir, dir, std.fs.path.dirname(path) orelse "", filename });
+        const final = try std.fs.path.join(arena, &.{ out_dir, dir, std.fs.path.dirname(path) orelse "", filename });
+        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, final, '/', std.fs.path.sep);
+        return final;
     }
 };
 
@@ -113,28 +113,32 @@ pub const TargetOutputs = struct {
 pub fn planOutputs(ctx: Context, project: Project, resolved: Resolved) ![]const TargetOutputs {
     const arena = ctx.arena;
     const outputs = try arena.alloc(TargetOutputs, resolved.targets.len);
-    var files: OutputFiles = .empty;
+    var files: OutputPaths = .empty;
     for (resolved.targets, outputs) |target, *output| {
         const final = try target.finalPath(arena, project.out_dir);
-        try reserve(ctx, &files, final, target.name);
+        try checkOutputCollision(ctx, &files, final, target.name);
         const objects = try arena.alloc([]const u8, target.sources.files.len);
         for (target.sources.files, objects) |source, *object| {
-            if (!description.isValidOutputPath(source.path)) {
+            // paths.expand has already normalized the source using host separators.
+            if (std.fs.path.isAbsolute(source.path) or
+                std.mem.startsWith(u8, source.path, ".." ++ std.fs.path.sep_str) or
+                (builtin.os.tag == .windows and std.mem.findScalar(u8, source.path, ':') != null))
+            {
                 try ctx.err.print("target '{s}': source '{s}' must be inside the project\n", .{ target.name, source.path });
                 return error.AlreadyReported;
             }
             const relative = try std.mem.concat(arena, u8, &.{ source.path, ".o" });
             object.* = try std.fs.path.join(arena, &.{ project.out_dir, "obj", target.name, relative });
-            try reserve(ctx, &files, object.*, target.name);
+            try checkOutputCollision(ctx, &files, object.*, target.name);
         }
         output.* = .{ .final_path = final, .objects = objects };
     }
     return outputs;
 }
 
-const OutputFiles = std.StringHashMapUnmanaged(enum { file, directory });
+const OutputPaths = std.StringHashMapUnmanaged(enum { file, directory });
 
-fn reserve(ctx: Context, files: *OutputFiles, path: []const u8, target: []const u8) !void {
+fn checkOutputCollision(ctx: Context, files: *OutputPaths, path: []const u8, target: []const u8) !void {
     const key = try std.ascii.allocLowerString(ctx.arena, path);
     var part: []const u8 = key;
     while (true) {
@@ -317,14 +321,14 @@ test "finalPath: only the filename follows the target platform" {
     const windows: description.TargetTriple = .{ .arch = .x86_64, .os = .windows };
     const desc = try description.fromText(ctx.arena, &.{
         .{ .name = "app", .target = windows },
-        .{ .name = "win", .target = windows, .kind = .library, .output_path = "tools/math" },
-        .{ .name = "unix", .kind = .library, .output_path = "tools\\math", .target = .{ .arch = .arm, .os = .linux } },
+        .{ .name = "win", .target = windows, .kind = .library, .output_path = "tools/core/math" },
+        .{ .name = "unix", .kind = .library, .output_path = "tools/core/math", .target = .{ .arch = .arm, .os = .linux } },
     });
     const targets = (try resolve(ctx, project, desc)).targets;
     const sep = std.fs.path.sep_str;
     try testing.expectEqualStrings("bin" ++ sep ++ "app.exe", try targets[0].finalPath(ctx.arena, ""));
-    try testing.expectEqualStrings("lib" ++ sep ++ "tools" ++ sep ++ "math.lib", try targets[1].finalPath(ctx.arena, ""));
-    try testing.expectEqualStrings("lib" ++ sep ++ "tools" ++ sep ++ "libmath.a", try targets[2].finalPath(ctx.arena, ""));
+    try testing.expectEqualStrings("lib" ++ sep ++ "tools" ++ sep ++ "core" ++ sep ++ "math.lib", try targets[1].finalPath(ctx.arena, ""));
+    try testing.expectEqualStrings("lib" ++ sep ++ "tools" ++ sep ++ "core" ++ sep ++ "libmath.a", try targets[2].finalPath(ctx.arena, ""));
 }
 
 test "planOutputs: mirror sources under each target without creating directories" {
@@ -380,7 +384,7 @@ test "planOutputs: final paths must be unique after platform naming" {
     const windows: description.TargetTriple = .{ .arch = .x86_64, .os = .windows };
     const app: description.TextTarget = .{ .target = linux, .output_path = "tools/app.exe" };
     for ([_]description.TextTarget{
-        .{ .name = "win", .target = windows, .output_path = "tools\\app" },
+        .{ .name = "win", .target = windows, .output_path = "tools/app" },
         .{ .name = "parent", .target = linux, .output_path = "tools" },
         .{ .name = "child", .target = linux, .output_path = "tools/app.exe/a" },
     }) |other| {

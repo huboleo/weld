@@ -155,6 +155,9 @@ fn addTarget(b: *Build, options: Options) !*Handle {
             }
 
             const output_path = std.mem.span(o.output_path orelse "");
+            if (std.mem.findScalar(u8, output_path, '\\') != null) {
+                fail("{s}(\"{s}\"): use '/' as the path separator in output_path", .{ function, name });
+            }
             if (output_path.len != 0 and !description.isValidOutputPath(output_path)) {
                 fail("{s}(\"{s}\"): output_path '{s}' must be a relative file path without '.' or '..' components", .{ function, name, output_path });
             }
@@ -166,15 +169,15 @@ fn addTarget(b: *Build, options: Options) !*Handle {
                 }
             }
 
-            const sources = try stringSlices(b.arena, o.sources, .{ .function = function, .target = name, .field = "sources" });
+            const sources = try pathSlices(b.arena, o.sources, .{ .function = function, .target = name, .field = "sources" });
             if (sources.len == 0) {
                 fail("{s}(\"{s}\"): sources is missing", .{ function, name });
             }
 
-            const includes = try stringSlices(b.arena, o.includes, .{ .function = function, .target = name, .field = "includes" });
+            const includes = try pathSlices(b.arena, o.includes, .{ .function = function, .target = name, .field = "includes" });
 
             const public_includes = if (kind == .library)
-                try stringSlices(b.arena, o.public_includes, .{ .function = function, .target = name, .field = "public_includes" })
+                try pathSlices(b.arena, o.public_includes, .{ .function = function, .target = name, .field = "public_includes" })
             else
                 &.{};
 
@@ -291,6 +294,16 @@ export fn weld_executable_link(target: ?*Handle, lib: ?*Handle) void {
 
 export fn weld_library_link(target: ?*Handle, lib: ?*Handle) void {
     link(.library, target, lib) catch @panic("out of memory");
+}
+
+fn pathSlices(arena: std.mem.Allocator, list: WeldStrings, origin: Origin) ![]const []const u8 {
+    const paths = try stringSlices(arena, list, origin);
+    for (paths, 0..) |path, i| {
+        if (std.mem.findScalar(u8, path, '\\') != null) {
+            fail("{s}(\"{s}\"): use '/' as the path separator in {s}[{d}]", .{ origin.function, origin.target, origin.field, i });
+        }
+    }
+    return paths;
 }
 
 /// Borrow the script's text until addTarget copies it into the string table.
